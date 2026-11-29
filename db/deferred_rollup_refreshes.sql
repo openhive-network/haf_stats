@@ -57,7 +57,16 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    -- The WHERE keeps the common case (an earlier day already recorded) from writing a row.
+    -- The common case, an earlier day already recorded, reads the row without locking it: the
+    -- parallel sync's daily retention can hold it for minutes (process_parallel_retention,
+    -- db/haf_stats_app.sql), and the INSERT below locks the row it conflicts with even when its
+    -- WHERE then leaves it as it is.
+    IF EXISTS (
+        SELECT 1 FROM haf_stats_app.deferred_rollup_refreshes AS d
+        WHERE d.processor = _processor AND d.dirty_from <= _dirty_from
+    ) THEN
+        RETURN TRUE;
+    END IF;
     INSERT INTO haf_stats_app.deferred_rollup_refreshes AS d (processor, dirty_from)
     VALUES (_processor, _dirty_from)
     ON CONFLICT (processor) DO UPDATE SET dirty_from = EXCLUDED.dirty_from

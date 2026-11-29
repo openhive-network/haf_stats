@@ -36,6 +36,16 @@ sum. The SQL side keeps it safe whatever the guess: two batches' stages live in 
 a range past HAF's irreversible block is not staged, and a group reads only stages marked
 complete for exactly its range.
 
+The batch's daily retention (haf_stats_app.process_parallel_retention, db/haf_stats_app.sql) is
+not in the driver's transaction either: once every group has committed, it is sent to a worker
+connection in a transaction of its own, and the batch finishes without waiting for it. About once a
+month of chain time it moves a month of daily rows into the rollups, minutes in the dense blocks,
+so it runs beside the next batches. The batches' retentions run on one thread, one after another
+in batch order. One that failed is logged, and raised by the next call, whose range is then
+delivered again; a live range waits for every one still running before process_blocks, which runs
+its own. At exit the interpreter waits for the thread to run what it was given, as it does for
+every executor's.
+
 A worker connection gets everything it runs for a batch in one round trip: the staging, or its
 share of the groups, as one query string of BEGIN; SELECT ...; COMMIT blocks, on a connection in
 autocommit mode. So a batch staged ahead waits on three round trips in a row -- begin, groups and
@@ -95,7 +105,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -111,6 +121,7 @@ SESSION_LOCK_SQL = (Path(__file__).resolve().parent.parent / "db" / "legacy_loop
 _STAGE_SQL = "SELECT haf_stats_app.stage_shared_batch(%s, %s, %s)"
 _STAGED_SQL = "SELECT haf_stats_app.shared_batch_complete(%s, %s)"
 _GROUP_SQL = "SELECT haf_stats_app.process_processor_group(%s, %s, %s)"
+_RETENTION_SQL = "BEGIN; SELECT haf_stats_app.process_parallel_retention(%s, %s); COMMIT"
 
 
 class _Cursor(Protocol):
@@ -208,6 +219,9 @@ class ParallelCoordinator:
         self._out_lock = threading.Lock()
         self._batch_blocks = 0
         self._ahead: Future[_Staged | None] | None = None
+        # One thread, so the batches' daily retentions run one after another, in batch order.
+        self._retention_executor: ThreadPoolExecutor | None = None
+        self._retentions: list[Future[None]] = []
 
     def process(self, conn: _Connection, first_block: int, last_block: int) -> None:
         started = time.monotonic()
@@ -215,11 +229,15 @@ class ParallelCoordinator:
         massive = self._parallelism > 1 and self._begin(cur, first_block, last_block)
         if massive and self._executor is None:
             self._prepare(cur)
+        # process_blocks runs a live range's daily retention itself, after the ones still running.
+        self._finished_retentions(drain=not massive)
         staging_started = time.monotonic()
         staged_ahead = self._staged_ahead()
         if not massive:
             cur.execute("CALL haf_stats_app.process_blocks(%s::hive.blocks_range)", (f"({first_block},{last_block})",))
             return
+        if self._retention_executor is None:
+            raise RuntimeError("the coordinator has no daily retention thread")
         if self._group_shares is None or self._executor is None:
             raise RuntimeError("the coordinator has no groups or staging steps")
         params = _worker_connection_params(conn)
@@ -238,6 +256,10 @@ class ParallelCoordinator:
             self._stage_ahead, params, self._stage_round_trips(), last_block + 1, last_block + self._batch_blocks
         )
         self._run_at_once(params, "processor groups", _GROUP_SQL, self._group_shares, first_block, last_block)
+        self._retentions.append(self._retention_executor.submit(
+            self._send, params, "daily retention", f"of blocks {first_block}..{last_block}", _RETENTION_SQL,
+            [first_block, last_block], False,
+        ))
         finish_started = time.monotonic()
         cur.execute("SELECT haf_stats_app.finish_parallel_range(%s, %s)", (first_block, last_block))
         group_seconds: dict[str, float | None] = cur.fetchone()[0]
@@ -329,6 +351,19 @@ class ParallelCoordinator:
         # sends at once: one per step of a level at most.
         widest = max(len(level) for level in self._stage_levels)
         self._executor = ThreadPoolExecutor(max_workers=workers + 1 + widest, thread_name_prefix="haf_stats_group")
+        self._retention_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haf_stats_retention")
+
+    def _finished_retentions(self, drain: bool) -> None:
+        """Forgets the daily retentions that have finished, every one once they all have when
+        `drain`, and raises the first of them that failed: the range is delivered again, and its
+        batch's retention catches up on the failed one's work."""
+        if drain:
+            wait(self._retentions)
+        finished = [f for f in self._retentions if f.done()]
+        self._retentions = [f for f in self._retentions if f not in finished]
+        failed = next((e for e in (f.exception() for f in finished) if e is not None), None)
+        if failed is not None:
+            raise failed
 
     def _staged_ahead(self) -> _Staged | None:
         """The range the previous batch staged ahead and how long that took, once that staging has
@@ -372,26 +407,40 @@ class ParallelCoordinator:
     ) -> Any:
         """`sql` for each name and the range, each committed on its own; then `check`, given the
         range, whose value is returned (None without one)."""
+        # One query string, so one round trip. A statement that fails leaves its BEGIN block
+        # aborted and the server skips the rest of the string; the blocks before it stay
+        # committed.
+        statements = [f"BEGIN; {sql}; COMMIT" for _ in names]
+        values: list[object] = [value for name in names for value in (name, first_block, last_block)]
+        if check is not None:
+            statements.append(check)
+            values += [first_block, last_block]
+        return self._send(params, kind, f"{', '.join(names)}, blocks {first_block}..{last_block}",
+                          "; ".join(statements), values, check is not None)
+
+    def _send(
+        self,
+        params: Mapping[str, str],
+        kind: str,
+        what: str,
+        query: str,
+        values: Sequence[object],
+        fetch: bool,
+    ) -> Any:
+        """`query` in one round trip on an idle worker connection, or a new one; the first column
+        of its row when `fetch` (None otherwise). A failure is logged as `kind` `what`."""
         try:
             worker = self._idle.get_nowait()
         except queue.Empty:
             worker = self._open_worker(params, kind)
         healthy = False
         try:
-            # One query string, so one round trip. A statement that fails leaves its BEGIN block
-            # aborted and the server skips the rest of the string; the blocks before it stay
-            # committed.
-            statements = [f"BEGIN; {sql}; COMMIT" for _ in names]
-            values: list[object] = [value for name in names for value in (name, first_block, last_block)]
-            if check is not None:
-                statements.append(check)
-                values += [first_block, last_block]
             cur = worker.cursor()
-            cur.execute("; ".join(statements), values)
-            result = cur.fetchone()[0] if check is not None else None
+            cur.execute(query, values)
+            result = cur.fetchone()[0] if fetch else None
             healthy = True
         except self._db_error as e:
-            self._log(f"{kind} {', '.join(names)}, blocks {first_block}..{last_block}, failed: {str(e).strip()}")
+            self._log(f"{kind} {what}, failed: {str(e).strip()}")
             healthy = self._rolled_back(worker)
             raise
         finally:

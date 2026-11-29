@@ -480,7 +480,7 @@ $$;
 -- for itself, lazily as a direct processor call does, only what is not shared for its range.
 -- process_daily_retention is not in a group: it reads and rewrites what
 -- users and custom_json write, and can restage this session's temp tables for an older day
--- (db/daily_retention.sql), so it runs after every group, in the batch's own transaction.
+-- (db/daily_retention.sql), so it runs after every group (run_daily_retention).
 --
 -- process_block_range runs the groups one after another in its own session. During massive sync
 -- scripts/haf_stats_parallel.py deals them out to worker connections that run at once instead
@@ -488,13 +488,15 @@ $$;
 -- (process_processor_group), and commits each with a row in processor_group_progress recording
 -- that the group has applied the batch. The batch's own
 -- transaction -- the one that moves the HAF context -- runs only once every group has
--- committed (finish_parallel_range): it runs process_daily_retention, deletes the batch's
--- progress rows and records the batch in app_status. So the context never moves past a batch a
+-- committed (finish_parallel_range): it deletes the batch's progress rows and records the batch in
+-- app_status. So the context never moves past a batch a
 -- group has not applied, and when the batch's transaction does not commit (a group failed, the
 -- process crashed) the batch is delivered again and every group that already applied it skips
 -- it: the progress row commits with the group's writes, or not at all. The row also holds the
 -- group's wall time on its connection, which finish_parallel_range returns for the
--- coordinator's per-batch line.
+-- coordinator's per-batch line. The batch's process_daily_retention also runs once every group has
+-- committed, but in a transaction of its own on another connection, beside the batch's own
+-- transaction and the next batches' groups (process_parallel_retention, db/haf_stats_app.sql).
 -- ---------------------------------------------------------------------------
 
 -- At most one row per group, and only while a batch is in flight: a group's row is written in
@@ -1156,14 +1158,12 @@ BEGIN
 END;
 $$;
 
--- What follows the groups in every batch, in the batch's own transaction: process_daily_retention,
--- then the in-flight batch's progress rows, which the groups' writes now stand for, and the marker
--- rows of every shared stage of a range starting at or before its last block: the HAF context's
--- move past the batch means none of those ranges can be delivered. The marker rows of the next
--- batch's range, staged ahead, stay. The staged rows stay until a later batch's slot step replaces
--- them ("Shared batch staging").
-DROP FUNCTION IF EXISTS haf_stats_app.finish_block_range;
-CREATE OR REPLACE FUNCTION haf_stats_app.finish_block_range(
+-- What follows the groups in every batch, timed as a processor is: process_daily_retention. In
+-- process_block_range it runs in the batch's own transaction; in the parallel massive sync on a
+-- worker connection of its own, beside the next batches (process_parallel_retention,
+-- db/haf_stats_app.sql).
+DROP FUNCTION IF EXISTS haf_stats_app.run_daily_retention;
+CREATE OR REPLACE FUNCTION haf_stats_app.run_daily_retention(
     _first_block INT,
     _last_block INT
 )
@@ -1178,6 +1178,25 @@ BEGIN
     PERFORM haf_stats_app.process_daily_retention(_first_block, _last_block);
     IF _timed THEN
         PERFORM haf_stats_app.report_processor_timing('process_daily_retention', _first_block, _last_block, _t, '{}', NULL);
+    END IF;
+END;
+$$;
+
+-- What ends every batch, in the batch's own transaction: the in-flight batch's progress rows,
+-- which the groups' writes now stand for, and the marker rows of every shared stage of a range
+-- starting at or before its last block: the HAF context's move past the batch means none of those
+-- ranges can be delivered. The marker rows of the next batch's range, staged ahead, stay. The
+-- staged rows stay until a later batch's slot step replaces them ("Shared batch staging").
+DROP FUNCTION IF EXISTS haf_stats_app.finish_block_range;
+CREATE OR REPLACE FUNCTION haf_stats_app.finish_block_range(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF current_setting('haf_stats.processor_timings', TRUE) = 'on' THEN
         PERFORM haf_stats_app.report_operation_counts(_first_block, _last_block);
     END IF;
     DELETE FROM haf_stats_app.processor_group_progress;
@@ -1206,6 +1225,7 @@ BEGIN
             PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block);
         END IF;
     END LOOP;
+    PERFORM haf_stats_app.run_daily_retention(_first_block, _last_block);
     PERFORM haf_stats_app.finish_block_range(_first_block, _last_block);
 END;
 $$;
