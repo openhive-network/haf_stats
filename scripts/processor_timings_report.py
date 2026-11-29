@@ -8,8 +8,8 @@
 DRIVER_LOG is haf_app_driver.py's output (with --server-messages=INFO) for a run with
 haf_stats.processor_timings = on (db/process_block_range.sql): one
 `haf_stats_processor_timing {...}` line per processor per batch (process_custom_json: one per
-shard of the custom_json group; the shared staging's prepare_batch_ops: one per part of the ops
-stage; see below for how they add up), one per rollup refresh a processor
+shard of the custom_json group; the shared staging's steps: one per part of the stage; see
+below for how they add up), one per rollup refresh a processor
 ran, and one `haf_stats_operation_counts {...}` line per batch. Every other line is ignored. The
 batches must cover blocks N..M exactly, each with every processor timed once (or once per shard)
 and its operations counted once; anything else -- no timings at all, a line that is not JSON, a
@@ -45,8 +45,8 @@ connection, and the step counts as their sum. The custom_json group's shards are
 of their own, so in a batch of the parallel path (one with a phase line) they ran on the worker
 connections at once -- with fewer connections than groups, a connection runs its shards one after
 another, and the slowest shard understates the step's wall time. A batch whose phase line has more
-than one staging round trip ("stage_level_seconds") had its staging split: the parts of the ops
-stage ran at once, each on a connection of its own.
+than one staging round trip ("stage_level_seconds") had its staging split: the parts of each
+shared stage ran at once, each on a connection of its own.
 
 During massive sync the processors skip their refreshes and record them instead, and
 haf_stats_app.run_deferred_rollup_refreshes() runs each once afterwards
@@ -109,7 +109,13 @@ PHASES: tuple[str, ...] = ("begin", "staging", "groups", "finish")
 
 #: The steps timed once per part, and in which batches their parts ran at once: those of the
 #: parallel path ("parallel"), or those whose staging was split ("split").
-_CONCURRENT_PARTS: dict[str, str] = {"prepare_batch_ops": "split", "process_custom_json": "parallel"}
+_CONCURRENT_PARTS: dict[str, str] = {
+    "prepare_batch_ops": "split",
+    "prepare_batch_authored_ops": "split",
+    "prepare_batch_exact_rc": "split",
+    "prepare_batch_custom_json_ops": "split",
+    "process_custom_json": "parallel",
+}
 
 #: The "reads" entry that stands for every non-virtual op type.
 NON_VIRTUAL = "non_virtual"

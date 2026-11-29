@@ -995,9 +995,22 @@ single-session path's (`tests/ci_shared_ops_parts_equality.sql`), also with the 
 connections of their own committing out of order, and in a batch of fewer blocks than parts
 (`tests/ci_shared_ops_parts_connections.sql`). The batch's line also holds each
 staging round trip's seconds (`stage_level_seconds`): one per level once the staging is split, so
-a rebuild shows each level's time. Each part times `prepare_batch_ops` on its own; for a batch
-whose staging was split, `scripts/processor_timings_report.py` counts the step as its slowest
-part, its wall time, and reports the parts' sum apart (`concurrent_parts`); likewise `process_custom_json`, timed once per shard of the custom_json group, counts as its slowest shard in a batch of the parallel path, whose shards ran as processor groups at once. The custom_json ops step joins the ops to their exact RC shares by
+a rebuild shows each level's time.
+
+That showed the level after the ops parts still bounding a dense batch: at 68-72M on steem-20
+it took 4.2-4.3 s, against 2.5 s for the ops parts and 2.9-3.0 s for the slowest group
+([#172](https://gitlab.syncad.com/hive/haf_stats/-/issues/172)). So authored_ops and exact_rc are
+loaded in parts too, along the ops parts' block sub-ranges: the `authored_ops_<k>` and
+`exact_rc_<k>` steps, eight at once in the last level. Each reads only the ops of its sub-range,
+through a view of the ops table filtered on their op ids, and the `exact_rc_<k>` step then joins
+that sub-range's custom_json ops to its shares (custom_json ops' part k); each stage is analyzed
+and marked complete by the part that commits last, as the ops stage is. A transaction lies in one
+block, so splitting the range by blocks changes no share, and the rows equal the single-session
+path's (`tests/ci_shared_ops_parts_equality.sql`). The staging is then the ops parts plus the
+slowest part of the last level, so at 68-72M it should still stand a little above the slowest
+group, not twice it. Each part times its step on its own; for a batch whose staging was split,
+`scripts/processor_timings_report.py` counts each staging step as its slowest part, its wall
+time, and reports the parts' sum apart (`concurrent_parts`); likewise `process_custom_json`, timed once per shard of the custom_json group, counts as its slowest shard in a batch of the parallel path, whose shards ran as processor groups at once. The custom_json ops step joins the ops to their exact RC shares by
 merging them in op id order, not by hashing the op ids (1.6 s hashed, 0.44 s merged at 60M).
 
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database

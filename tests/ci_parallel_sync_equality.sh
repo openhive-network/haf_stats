@@ -35,10 +35,10 @@
 #             it (haf_stats_app.processor_group_from past the first block), and the next batch is
 #             staged again. This leg stages with HAF_STATS_SPLIT_STAGING_SECONDS=0, each step of a
 #             staging level on a connection of its own, and before the resume a trigger fails the
-#             authored_ops step of the batch after the failed one twice, staged ahead and staged
+#             authored_ops_0 step of the batch after the failed one twice, staged ahead and staged
 #             by itself: the resume must stop on it before that batch with the other three
-#             stages committed by the steps beside it, and a second resume, delivering the batch
-#             again, stages the rest;
+#             stages and authored_ops' other parts committed by the steps beside it, and a second
+#             resume, delivering the batch again, stages the rest;
 #   serial    the same failures and partial batch, with the staging kept, then resumed at
 #             parallelism 1: the single-session process_block_range skips what the groups
 #             and shards have applied.
@@ -233,12 +233,12 @@ fail_and_resume() {
     psql "$haf_url/$db" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$out/$name.checksums"
 }
 
-# DB LOG FIRST SPLIT: the authored_ops step of the batch from block FIRST fails twice, on its
+# DB LOG FIRST SPLIT: the authored_ops_0 step of the batch from block FIRST fails twice, on its
 # marker row: staged ahead (the batch before it needs no staging: each of its groups has applied
 # part of it), then staged before its own groups. The resume must stop on the second with the
-# batch's other stages committed by the steps beside it on other connections (one step after
-# another on one connection, exact_rc would never have run), and its context before the batch,
-# so that the batch is delivered again.
+# batch's other stages and parts committed by the steps beside it on other connections (one step
+# after another on one connection, the exact_rc parts would never have run), authored_ops not
+# marked complete, and its context before the batch, so that the batch is delivered again.
 fail_staging_twice() {
     local db="$1" log="$2" first="$3" split="$4" staged expected at
     q "$db" "
@@ -247,32 +247,37 @@ fail_staging_twice() {
         CREATE FUNCTION haf_stats_app.ci_fail_stage_twice() RETURNS TRIGGER LANGUAGE plpgsql AS \$\$
         BEGIN
             IF nextval('haf_stats_app.ci_fail_stage_twice') <= 2 THEN
-                RAISE EXCEPTION 'ci: injected authored_ops staging failure at blocks %..%', NEW.first_block, NEW.last_block;
+                RAISE EXCEPTION 'ci: injected authored_ops_0 staging failure at blocks %..%', NEW.first_block, NEW.last_block;
             END IF;
             RETURN NEW;
         END \$\$;
         CREATE TRIGGER ci_fail_stage_twice BEFORE INSERT ON haf_stats_app.shared_batch_marker
-        FOR EACH ROW WHEN (NEW.stage = 'authored_ops' AND NEW.first_block = $first)
+        FOR EACH ROW WHEN (NEW.stage = 'authored_ops_0' AND NEW.first_block = $first)
         EXECUTE FUNCTION haf_stats_app.ci_fail_stage_twice();
     " >/dev/null || return 1
     if sync_to_stop "$db" "$log" 4 "$split"; then
         echo "the resume passed the injected staging failures"; return 1
     fi
-    grep -q "batch staging ahead authored_ops, blocks $first\.\..*failed: .*ci: injected authored_ops staging failure" "$log" \
+    grep -q "batch staging ahead authored_ops_0, blocks $first\.\..*failed: .*ci: injected authored_ops_0 staging failure" "$log" \
         || { echo "the staging ahead of the batch from $first did not fail split on the injected failure:"; tail -40 "$log"; return 1; }
-    grep -q "batch staging steps authored_ops, blocks $first\.\..*failed: .*ci: injected authored_ops staging failure" "$log" \
+    grep -q "batch staging steps authored_ops_0, blocks $first\.\..*failed: .*ci: injected authored_ops_0 staging failure" "$log" \
         || { echo "the resume did not stop on the injected failure of the batch from $first staging itself, split:"; tail -40 "$log"; return 1; }
     staged="$(q "$db" "SELECT string_agg(DISTINCT stage COLLATE \"C\", ',' ORDER BY stage COLLATE \"C\") FROM haf_stats_app.shared_batch_marker
                        WHERE first_block = $first")" || return 1
-    expected="custom_json_ops,exact_rc,ops,$(q "$db" "SELECT string_agg('ops_' || k, ',' ORDER BY k)
-                                                      FROM generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k"),slot" || return 1
+    expected="$(q "$db" "SELECT string_agg(s COLLATE \"C\", ',' ORDER BY s COLLATE \"C\") FROM (
+                             SELECT unnest(ARRAY['slot', 'ops', 'exact_rc', 'custom_json_ops']) AS s
+                             UNION ALL
+                             SELECT p || '_' || k
+                             FROM unnest(ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops']) AS p,
+                                  generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k
+                             WHERE p || '_' || k <> 'authored_ops_0') AS e")" || return 1
     [ "$staged" = "$expected" ] \
-        || { echo "after the failed authored_ops steps, stages '$staged' of the batch from $first committed, not $expected"; return 1; }
+        || { echo "after the failed authored_ops_0 steps, stages '$staged' of the batch from $first committed, not $expected"; return 1; }
     at="$(q "$db" "SELECT last_processed_block FROM haf_stats_app.app_status")" || return 1
     [ "$at" = "$((first - 1))" ] || { echo "the resume stopped at block $at, not before the batch from $first"; return 1; }
     q "$db" "SET ROLE haf_stats_owner; DROP TRIGGER ci_fail_stage_twice ON haf_stats_app.shared_batch_marker;
              DROP FUNCTION haf_stats_app.ci_fail_stage_twice(); DROP SEQUENCE haf_stats_app.ci_fail_stage_twice;" >/dev/null || return 1
-    echo "the resume stopped on the injected authored_ops staging failures of the batch from $first, with $staged committed beside them"
+    echo "the resume stopped on the injected authored_ops_0 staging failures of the batch from $first, with $staged committed beside them"
 }
 
 # NAME: its checksums against single's.
