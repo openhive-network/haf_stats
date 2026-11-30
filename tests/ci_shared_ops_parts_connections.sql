@@ -1,19 +1,27 @@
--- The shared batch staging's ops parts (stage_shared_batch's ops_<k> steps, #171) on connections
--- of their own, as the parallel sync runs them once its staging is split. Each part commits its
--- rows with its marker, and the part that commits last -- whichever it is -- must mark the ops
--- stage complete, once: the ops-finish lock each part takes before its commit is what makes the
--- last one see every other part's marker. tests/ci_shared_ops_parts_equality.sql runs the parts in
--- one transaction, where that lock is never waited for.
+-- The shared batch staging's parts (stage_shared_batch's ops_<k> steps, #171, and the
+-- authored_ops_<k> and exact_rc_<k> steps of the level after them, #172) on connections of their
+-- own, as the parallel sync runs them once its staging is split. Each part commits its rows with
+-- its marker, and the part of a stage that commits last -- whichever it is -- must mark the stage
+-- complete, once (the last exact_rc part custom_json_ops too): the stage's finish lock each part
+-- takes before its commit is what makes the last one see every other part's marker.
+-- tests/ci_shared_ops_parts_equality.sql runs the parts in one transaction, where that lock is
+-- never waited for.
 --
 --   OUT OF ORDER  blocks 6680-6690 (parts of 2, 3, 3 and 3 blocks), the parts committing in the
 --                 order 2, 0, 3, 1: each part after the first loads its rows while the part before
 --                 it is still open, holding the lock, and is seen waiting for that lock; the ops
 --                 stage is not marked complete until the last part commits.
+--   LEVEL 2 OUT OF ORDER
+--                 the same blocks' authored_ops parts in the order 2, 0, 3, 1, then their exact_rc
+--                 parts in the order 3, 1, 0, 2, each the same way: neither stage, nor
+--                 custom_json_ops, is marked complete until its last part commits.
 --   SHORT BATCH   blocks 6695-6696, fewer blocks than parts, so parts 0 and 2 load nothing; every
 --                 part sent at once, each in a transaction of its own.
 --
--- Each time exactly one ops marker must be written, with the full set's op types, every part
--- marked, and the staged rows must be prepare_batch_ops' for the range, as a multiset.
+-- Each time exactly one marker of each stage must be written, the ops marker with the full set's
+-- op types, every part marked, and the staged rows must be prepare_batch_ops', or
+-- prepare_batch_authored_ops', prepare_batch_exact_rc's and prepare_batch_custom_json_ops', for the
+-- range, as multisets.
 --
 -- The other connections must see the fixture, so the setup is committed and undone at the end;
 -- the setup, the scenarios and the connections record a failure rather than stop the file, and
@@ -47,20 +55,28 @@ BEGIN
     UNION ALL
     VALUES (6695, TIMESTAMP '2021-10-08 00:00:45'), (6696, TIMESTAMP '2021-10-08 00:00:48');
 
-    -- An op at each outer edge of each part of 6680-6690, non-virtual and staged virtual; blocks
-    -- 6683, 6686 and 6689 hold none.
+    INSERT INTO hafd.accounts (id, name) VALUES
+    (972001, 'spc-alice'), (972002, 'spc-bob'), (972003, 'spc-carol'), (972004, 'spc-dave');
+
+    -- An op at each outer edge of each part of 6680-6690, non-virtual and staged virtual, and two
+    -- custom_json ops, each in a transaction with another op; blocks 6683, 6686 and 6689 hold none.
     INSERT INTO hafd.operations (id, op_type_id, body_value, trx_in_block) VALUES
     (hafd.operation_id(6680, 0), 1, '{"voter": "spc-alice", "author": "spc-bob", "permlink": "p", "weight": 10000}', 0),
     (hafd.operation_id(6681, 1), 2, '{"from": "spc-bob", "to": "spc-alice", "amount": "1.000 HIVE", "memo": ""}', 0),
     (hafd.operation_id(6682, 0), 64, '{"producer": "spc-carol", "vesting_shares": "1.000000 VESTS"}', -1),
     (hafd.operation_id(6684, 3), 1, '{"voter": "spc-carol", "author": "spc-alice", "permlink": "q", "weight": 5000}', 1),
+    (hafd.operation_id(6684, 4), 18, '{"id": "follow", "json": "[]", "required_auths": [], "required_posting_auths": ["spc-carol"]}', 1),
     (hafd.operation_id(6685, 0), 2, '{"from": "spc-alice", "to": "spc-dave", "amount": "2.000 HIVE", "memo": "m"}', 0),
     (hafd.operation_id(6687, 2), 64, '{"producer": "spc-dave", "vesting_shares": "2.000000 VESTS"}', -1),
     (hafd.operation_id(6688, 0), 1, '{"voter": "spc-dave", "author": "spc-carol", "permlink": "r", "weight": 100}', 0),
     (hafd.operation_id(6690, 5), 2, '{"from": "spc-dave", "to": "spc-bob", "amount": "3.000 HIVE", "memo": ""}', 2),
+    (hafd.operation_id(6690, 6), 18, '{"id": "sm_claim_daily", "json": "{}", "required_auths": ["spc-dave"], "required_posting_auths": []}', 2),
     (hafd.operation_id(6695, 0), 1, '{"voter": "spc-bob", "author": "spc-dave", "permlink": "s", "weight": 200}', 0),
     (hafd.operation_id(6696, 1), 2, '{"from": "spc-carol", "to": "spc-bob", "amount": "4.000 HIVE", "memo": ""}', 0),
     (hafd.operation_id(6696, 2), 64, '{"producer": "spc-bob", "vesting_shares": "3.000000 VESTS"}', -1);
+    INSERT INTO hafd.transactions (block_num, trx_in_block, rc_cost) VALUES
+    (6680, 0, 100000000), (6681, 0, 200000000), (6684, 1, 300000001), (6685, 0, 50000000),
+    (6688, 0, 70000000), (6690, 2, 400000003);
 
     UPDATE ci173_saved SET set_up = TRUE;
 EXCEPTION WHEN OTHERS THEN
@@ -69,9 +85,9 @@ END;
 $setup$;
 
 -- Waits, up to 30 s, until the statement sent on _conn (backend _pid) has returned (_blocked
--- FALSE) or is waiting for the ops-finish lock (_blocked TRUE); fails if it returns while it
+-- FALSE) or is waiting for _stage's finish lock (_blocked TRUE); fails if it returns while it
 -- should be waiting.
-CREATE FUNCTION pg_temp.ci173_wait(_conn TEXT, _pid INT, _blocked BOOLEAN)
+CREATE FUNCTION pg_temp.ci173_wait(_conn TEXT, _pid INT, _blocked BOOLEAN, _stage TEXT DEFAULT 'ops')
 RETURNS VOID
 LANGUAGE plpgsql
 AS $fn$
@@ -81,19 +97,19 @@ BEGIN
     LOOP
         IF dblink_is_busy(_conn) = 0 THEN
             IF _blocked THEN
-                RAISE EXCEPTION 'FAIL: % returned without waiting for the ops-finish lock', _conn;
+                RAISE EXCEPTION 'FAIL: % returned without waiting for the %-finish lock', _conn, _stage;
             END IF;
             RETURN;
         END IF;
         IF _blocked AND EXISTS (
             SELECT FROM pg_locks AS l
             WHERE l.pid = _pid AND l.locktype = 'advisory' AND NOT l.granted
-              AND l.objid::BIGINT = (hashtext('ops')::BIGINT & 4294967295)
+              AND l.objid::BIGINT = (hashtext(_stage)::BIGINT & 4294967295)
         ) THEN
             RETURN;
         END IF;
         IF clock_timestamp() > _deadline THEN
-            RAISE EXCEPTION 'FAIL: % neither returned nor waited for the ops-finish lock in 30 s', _conn;
+            RAISE EXCEPTION 'FAIL: % neither returned nor waited for the %-finish lock in 30 s', _conn, _stage;
         END IF;
         PERFORM pg_sleep(0.05);
     END LOOP;
@@ -112,12 +128,12 @@ BEGIN
 END;
 $fn$;
 
-CREATE FUNCTION pg_temp.ci173_ops_marked(_first INT, _last INT)
+CREATE FUNCTION pg_temp.ci173_marked(_stage TEXT, _first INT, _last INT)
 RETURNS BIGINT
 LANGUAGE sql
 AS $fn$
     SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
-    WHERE m.stage = 'ops' AND m.first_block = _first AND m.last_block = _last;
+    WHERE m.stage = _stage AND m.first_block = _first AND m.last_block = _last;
 $fn$;
 
 -- Fails unless _first.._last's ops stage is marked complete once, with every part, and holds
@@ -132,7 +148,7 @@ DECLARE
     _staged BIGINT;
     _n BIGINT;
 BEGIN
-    _n := pg_temp.ci173_ops_marked(_first, _last);
+    _n := pg_temp.ci173_marked('ops', _first, _last);
     IF _n <> 1 THEN
         RAISE EXCEPTION 'FAIL: %: % ops markers for %-%, not 1', _scenario, _n, _first, _last;
     END IF;
@@ -174,6 +190,58 @@ BEGIN
     END IF;
     RAISE NOTICE '%: % parts on their own connections staged %-% once, the same % rows as prepare_batch_ops',
         _scenario, _parts, _first, _last, _staged;
+END;
+$fn$;
+
+-- Fails unless _first.._last's authored_ops, exact_rc and custom_json_ops stages are each marked
+-- complete once, with every part of authored_ops and exact_rc, and hold, none of them empty,
+-- prepare_batch_authored_ops', prepare_batch_exact_rc's and prepare_batch_custom_json_ops' rows for
+-- the range, as multisets.
+CREATE FUNCTION pg_temp.ci173_check_level_2(_scenario TEXT, _first INT, _last INT)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+    _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _slot SMALLINT;
+    _stage TEXT;
+    _staged BIGINT;
+    _n BIGINT;
+BEGIN
+    FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
+        _n := pg_temp.ci173_marked(_stage, _first, _last);
+        IF _n <> 1 THEN
+            RAISE EXCEPTION 'FAIL: %: % % markers for %-%, not 1', _scenario, _n, _stage, _first, _last;
+        END IF;
+    END LOOP;
+    SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
+    WHERE m.stage = 'exact_rc' AND m.first_block = _first AND m.last_block = _last;
+    SELECT COUNT(*) INTO _n FROM haf_stats_app.shared_batch_marker AS m
+    WHERE m.slot = _slot AND m.first_block = _first AND m.last_block = _last
+      AND m.stage IN (SELECT s || '_' || k FROM unnest(ARRAY['authored_ops', 'exact_rc']) AS s
+                      CROSS JOIN generate_series(0, _parts - 1) AS k);
+    IF _n <> 2 * _parts THEN
+        RAISE EXCEPTION 'FAIL: %: % of the % parts of authored_ops and exact_rc of %-% are marked', _scenario, _n, 2 * _parts, _first, _last;
+    END IF;
+
+    PERFORM haf_stats_app.prepare_batch_authored_ops(_first, _last);
+    PERFORM haf_stats_app.prepare_batch_custom_json_ops(_first, _last);
+    FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
+        EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_' || _stage || '_' || _slot) INTO _staged;
+        EXECUTE format($q$
+            SELECT count(*) FROM (
+                (SELECT * FROM haf_stats_app.%1$I EXCEPT ALL SELECT * FROM %2$I)
+                UNION ALL
+                (SELECT * FROM %2$I EXCEPT ALL SELECT * FROM haf_stats_app.%1$I)
+            ) AS d
+        $q$, 'shared_batch_' || _stage || '_' || _slot, 'haf_stats_batch_' || _stage) INTO _n;
+        IF _n <> 0 OR _staged = 0 THEN
+            RAISE EXCEPTION 'FAIL: %: the shared % stage of %-% (% rows) differs from prepare_batch_%''s in % rows, or is empty',
+                _scenario, _stage, _first, _last, _staged, _stage, _n;
+        END IF;
+    END LOOP;
+    RAISE NOTICE '%: the parts of authored_ops and exact_rc on their own connections staged %-% once, with prepare_batch_*''s rows',
+        _scenario, _first, _last;
 END;
 $fn$;
 
@@ -229,7 +297,7 @@ BEGIN
         -- This session sees only what the parts committed: those before _k, not _k, which has
         -- loaded its rows and is still open. Whichever part _k is, the last one included, no
         -- ops marker may be visible yet.
-        _marked := pg_temp.ci173_ops_marked(6680, 6690);
+        _marked := pg_temp.ci173_marked('ops', 6680, 6690);
         IF _marked <> 0 THEN
             RAISE EXCEPTION 'FAIL: out of order: % ops markers of 6680-6690 are visible with % of its % parts committed and part % loaded but open',
                 _marked, _i - 1, cardinality(_order), _k;
@@ -237,11 +305,55 @@ BEGIN
         _prev := _k;
     END LOOP;
     PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
-    PERFORM pg_temp.ci173_check('out of order', 6680, 6690, 8);
+    PERFORM pg_temp.ci173_check('out of order', 6680, 6690, 10);
 EXCEPTION WHEN OTHERS THEN
     INSERT INTO ci173_result VALUES (SQLERRM);
 END;
 $out_of_order$;
+
+-- LEVEL 2 OUT OF ORDER
+DO $level_2_out_of_order$
+DECLARE
+    _orders JSONB := '{"authored_ops": [2, 0, 3, 1], "exact_rc": [3, 1, 0, 2]}';
+    _stage TEXT;
+    _order INT [];
+    _k INT;
+    _prev INT;
+    _marked BIGINT;
+    _conn TEXT;
+BEGIN
+    IF EXISTS (SELECT FROM ci173_result) THEN
+        RETURN;
+    END IF;
+    FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
+        _order := ARRAY(SELECT jsonb_array_elements_text(_orders -> _stage)::INT);
+        _prev := NULL;
+        FOR _i IN 1..cardinality(_order) LOOP
+            _k := _order[_i];
+            _conn := 'ci173_part_' || _k;
+            PERFORM dblink_exec(_conn, 'BEGIN');
+            PERFORM dblink_send_query(_conn, format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6690)', _stage || '_' || _k));
+            IF _prev IS NOT NULL THEN
+                PERFORM pg_temp.ci173_wait(_conn, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), TRUE, _stage);
+                PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
+            END IF;
+            PERFORM pg_temp.ci173_wait(_conn, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), FALSE, _stage);
+            PERFORM pg_temp.ci173_returned(_conn);
+            _marked := pg_temp.ci173_marked(_stage, 6680, 6690)
+                       + CASE WHEN _stage = 'exact_rc' THEN pg_temp.ci173_marked('custom_json_ops', 6680, 6690) ELSE 0 END;
+            IF _marked <> 0 THEN
+                RAISE EXCEPTION 'FAIL: level 2 out of order: % markers of the % stage of 6680-6690 are visible with % of its % parts committed and part % loaded but open',
+                    _marked, _stage, _i - 1, cardinality(_order), _k;
+            END IF;
+            _prev := _k;
+        END LOOP;
+        PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
+    END LOOP;
+    PERFORM pg_temp.ci173_check_level_2('level 2 out of order', 6680, 6690);
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO ci173_result VALUES (SQLERRM);
+END;
+$level_2_out_of_order$;
 
 -- SHORT BATCH
 DO $short_batch$
@@ -283,12 +395,17 @@ $cleanup$;
 DO $staged$
 DECLARE
     _slot SMALLINT;
+    _stage TEXT;
 BEGIN
     FOR _slot IN
         SELECT DISTINCT m.slot FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.stage = 'slot' AND m.first_block IN (6680, 6695)
     LOOP
         EXECUTE format('DELETE FROM haf_stats_app.%I WHERE block_num BETWEEN 6680 AND 6696', 'shared_batch_ops_' || _slot);
+        FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
+            EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s AND op_id < %s', 'shared_batch_' || _stage || '_' || _slot,
+                           hafd.operation_id(6680, 0), hafd.operation_id(6697, 0));
+        END LOOP;
     END LOOP;
 END;
 $staged$;
@@ -298,7 +415,9 @@ BEGIN
     IF (SELECT set_up FROM ci173_saved) THEN
         DELETE FROM hafd.operations
         WHERE id >= hafd.operation_id(6680, 0) AND id < hafd.operation_id(6697, 0);
+        DELETE FROM hafd.transactions WHERE block_num BETWEEN 6680 AND 6696;
         DELETE FROM hafd.blocks WHERE num BETWEEN 6680 AND 6696;
+        DELETE FROM hafd.accounts WHERE id BETWEEN 972001 AND 972004;
         DROP FUNCTION hive.app_get_irreversible_block();
     END IF;
 END;

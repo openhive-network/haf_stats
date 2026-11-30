@@ -2,17 +2,21 @@
 -- steps, #171), against the session-local staging the single-session path reads
 -- (prepare_batch_ops): over blocks 6630-6636, which the parts split unevenly (1, 2, 2 and 2
 -- blocks), every staged row must be the same, as a multiset. The ops stage is complete only once
--- every part is in, whatever order the parts run in; a part run again stages nothing twice; and
--- the parts of the level after it stage from the parted table. A step named like a part but not
--- one of them is refused. (tests/ci_shared_ops_parts_connections.sql runs the parts on connections
--- of their own.)
+-- every part is in, whatever order the parts run in; and a part run again stages nothing twice. A
+-- step named like a part but not one of them is refused. (tests/ci_shared_ops_parts_connections.sql
+-- runs the parts on connections of their own.)
 --
 -- The authored_ops, exact_rc and custom_json_ops stages, loaded in parts along the same block
--- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172), against prepare_batch_authored_ops,
--- prepare_batch_exact_rc and prepare_batch_custom_json_ops: over the rcexact fixture's blocks
--- 6500-6503 (tests/ci_setup.sql: single-op and multi-op transactions, custom_json ops with an id,
--- signers with accounts), a part per block, every staged row must be the same, as a multiset, and
--- each stage is complete only once its last part is in.
+-- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172) from the parted ops table, against
+-- prepare_batch_authored_ops, prepare_batch_exact_rc and prepare_batch_custom_json_ops: every staged
+-- row must be the same, as a multiset, and each stage is complete only once its last part is in.
+-- Over three ranges:
+--
+--   UNEVEN       6630-6636, the parts of 1, 2, 2 and 2 blocks above, with a multi-op transaction
+--                with a recorded cost at each part's outer edges but the empty block 6633;
+--   PART A BLOCK the rcexact fixture's blocks 6500-6503 (tests/ci_setup.sql: single-op and
+--                multi-op transactions, custom_json ops with an id, signers with accounts);
+--   EMPTY PARTS  its blocks 6502-6503, fewer blocks than parts: parts 0 and 2 load nothing.
 --
 -- One transaction, rolled back.
 \set ON_ERROR_STOP on
@@ -42,20 +46,42 @@ INSERT INTO hafd.blocks (num, created_at) VALUES
 (6635, '2021-10-08 00:00:09'),
 (6636, '2021-10-08 00:00:12');
 
+INSERT INTO hafd.accounts (id, name) VALUES
+(971001, 'sop-alice'), (971002, 'sop-bob'), (971003, 'sop-carol'), (971004, 'sop-dave')
+ON CONFLICT DO NOTHING;
+
 -- Block 6633 holds no operation. Each other block holds non-virtual ops, a staged virtual op or
--- the unstaged one; the first and last blocks' ops sit at the parts' outer edges.
+-- the unstaged one; the first and last blocks' ops sit at the parts' outer edges, and so does a
+-- transaction of more than one op in each of 6630, 6631, 6632, 6634, 6635 and 6636.
 INSERT INTO hafd.operations (id, op_type_id, body_value, trx_in_block) VALUES
 (hafd.operation_id(6630, 0), 1, '{"voter": "sop-alice", "author": "sop-bob", "permlink": "p", "weight": 10000}', 0),
 (hafd.operation_id(6630, 1), 18, '{"id": "follow", "json": "[]", "required_auths": [], "required_posting_auths": ["sop-alice"]}', 1),
+(hafd.operation_id(6630, 2), 1, '{"voter": "sop-alice", "author": "sop-carol", "permlink": "p2", "weight": 5000}', 1),
 (hafd.operation_id(6631, 1), 2, '{"from": "sop-bob", "to": "sop-alice", "amount": "1.000 HIVE", "memo": ""}', 0),
 (hafd.operation_id(6631, 2), 97, '{"ci": "unstaged"}', -1),
+(hafd.operation_id(6631, 3), 18, '{"id": "sm_claim_daily", "json": "{}", "required_auths": [], "required_posting_auths": ["sop-bob"]}', 0),
 (hafd.operation_id(6632, 1), 64, '{"producer": "sop-carol", "vesting_shares": "1.000000 VESTS"}', -1),
 (hafd.operation_id(6632, 2), 18, '{"id": "sm_claim_daily", "json": "{}", "required_auths": ["sop-bob"], "required_posting_auths": []}', 0),
+(hafd.operation_id(6632, 3), 1, '{"voter": "sop-bob", "author": "sop-dave", "permlink": "s", "weight": 300}', 0),
 (hafd.operation_id(6634, 1), 1, '{"voter": "sop-carol", "author": "sop-alice", "permlink": "q", "weight": 5000}', 0),
 (hafd.operation_id(6634, 2), 86, '{"producer": "sop-dave"}', -1),
+(hafd.operation_id(6634, 3), 18, '{"id": "follow", "json": "[2]", "required_auths": ["sop-carol", "sop-dave"], "required_posting_auths": []}', 0),
 (hafd.operation_id(6635, 1), 2, '{"from": "sop-alice", "to": "sop-dave", "amount": "2.000 HIVE", "memo": "m"}', 0),
+(hafd.operation_id(6635, 2), 1, '{"voter": "sop-alice", "author": "sop-bob", "permlink": "t", "weight": 700}', 0),
 (hafd.operation_id(6636, 0), 18, '{"id": "follow", "json": "[1]", "required_auths": [], "required_posting_auths": ["sop-dave"]}', 0),
-(hafd.operation_id(6636, 9), 1, '{"voter": "sop-dave", "author": "sop-carol", "permlink": "r", "weight": 100}', 1);
+(hafd.operation_id(6636, 9), 1, '{"voter": "sop-dave", "author": "sop-carol", "permlink": "r", "weight": 100}', 1),
+(hafd.operation_id(6636, 10), 2, '{"from": "sop-carol", "to": "sop-bob", "amount": "3.000 HIVE", "memo": ""}', 1);
+
+-- Every transaction has a recorded cost but one, whose ops keep the estimate.
+INSERT INTO hafd.transactions (block_num, trx_in_block, rc_cost) VALUES
+(6630, 0, 90000000),
+(6630, 1, 300000001),
+(6631, 0, 250000000),
+(6632, 0, 410000003),
+(6634, 0, 120000000),
+(6635, 0, NULL),
+(6636, 0, 80000000),
+(6636, 1, 1000001);
 
 SET ROLE haf_stats_owner;
 
@@ -126,14 +152,6 @@ BEGIN
         RAISE EXCEPTION 'FAIL: part 1 run again changed the staged rows from % to %', _rows, _n;
     END IF;
 
-    -- The level after the parts reads them as one stage.
-    FOR _step IN SELECT jsonb_array_elements_text(_levels->2) LOOP
-        PERFORM haf_stats_app.stage_shared_batch(_step, 6630, 6636);
-    END LOOP;
-    IF NOT haf_stats_app.shared_batch_complete(6630, 6636) THEN
-        RAISE EXCEPTION 'FAIL: blocks 6630-6636 are not staged complete after every step';
-    END IF;
-
     EXECUTE format('CREATE TEMP TABLE ci_shared_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
     PERFORM haf_stats_app.prepare_batch_ops(6630, 6636);
 
@@ -154,16 +172,27 @@ BEGIN
         RAISE EXCEPTION 'FAIL: the parted shared ops stage differs from prepare_batch_ops in % rows', _n;
     END IF;
     -- Every fixture op but the unstaged virtual one.
-    IF _rows <> 10 THEN
-        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 10', _rows;
+    IF _rows <> 16 THEN
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 16', _rows;
     END IF;
     RAISE NOTICE 'the ops stage staged in % parts holds the same % rows as prepare_batch_ops', _parts, _rows;
 END;
 $parts$;
 
-DO $readers$
+
+-- Stages _first.._last's authored_ops and exact_rc parts, the last part first and the first part
+-- last, after its slot step and ops parts (which find a range already staged so and stage nothing),
+-- and fails unless each stage is marked complete only once its last part is in, and the three
+-- stages then hold prepare_batch_authored_ops', prepare_batch_exact_rc's and
+-- prepare_batch_custom_json_ops' rows for the range, as multisets. Returns each part's sub-range
+-- and its staged rows of each stage (of custom_json_ops, those with a share).
+CREATE FUNCTION pg_temp.ci_readers_staged(_first INT, _last INT)
+RETURNS TABLE (part INT, part_from INT, part_to INT, authored_ops BIGINT, exact_rc BIGINT, custom_json_ops BIGINT)
+LANGUAGE plpgsql
+AS $fn$
 DECLARE
     _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _blocks INT := _last - _first + 1;
     _order INT [];
     _part INT;
     _stage TEXT;
@@ -171,36 +200,38 @@ DECLARE
     _n BIGINT;
     _rows BIGINT;
 BEGIN
-    -- The ops stage's comparison above left its session-local table; the steps stage through views.
-    DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops;
+    -- The previous range's session-local tables; the steps stage through views of the same names.
+    DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops, pg_temp.haf_stats_batch_authored_ops,
+        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops,
+        pg_temp.ci_shared_authored_ops, pg_temp.ci_shared_exact_rc, pg_temp.ci_shared_custom_json_ops;
 
-    PERFORM haf_stats_app.stage_shared_batch('slot', 6500, 6503);
+    PERFORM haf_stats_app.stage_shared_batch('slot', _first, _last);
     SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
-    WHERE m.stage = 'slot' AND m.first_block = 6500 AND m.last_block = 6503;
+    WHERE m.stage = 'slot' AND m.first_block = _first AND m.last_block = _last;
     FOR _part IN 0 .. _parts - 1 LOOP
-        PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, 6500, 6503);
+        PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
     END LOOP;
 
-    -- Each stage's parts, the last part first and the first part last.
     SELECT array_agg(k ORDER BY k DESC) INTO _order FROM generate_series(0, _parts - 1) AS k;
     FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
         FOREACH _part IN ARRAY _order LOOP
             IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
-                       WHERE m.first_block = 6500 AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END)) THEN
-                RAISE EXCEPTION 'FAIL: the % stage was marked complete before part % was staged', _stage, _part;
+                       WHERE m.first_block = _first AND m.last_block = _last
+                         AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END)) THEN
+                RAISE EXCEPTION 'FAIL: %-%: the % stage was marked complete before part % was staged', _first, _last, _stage, _part;
             END IF;
-            PERFORM haf_stats_app.stage_shared_batch(_stage || '_' || _part, 6500, 6503);
+            PERFORM haf_stats_app.stage_shared_batch(_stage || '_' || _part, _first, _last);
         END LOOP;
     END LOOP;
-    IF NOT haf_stats_app.shared_batch_complete(6500, 6503) THEN
-        RAISE EXCEPTION 'FAIL: blocks 6500-6503 are not staged complete after every part';
+    IF NOT haf_stats_app.shared_batch_complete(_first, _last) THEN
+        RAISE EXCEPTION 'FAIL: blocks %-% are not staged complete after every part', _first, _last;
     END IF;
 
     EXECUTE format('CREATE TEMP TABLE ci_shared_authored_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
     EXECUTE format('CREATE TEMP TABLE ci_shared_exact_rc AS SELECT * FROM haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
     EXECUTE format('CREATE TEMP TABLE ci_shared_custom_json_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_custom_json_ops_' || _slot);
-    PERFORM haf_stats_app.prepare_batch_authored_ops(6500, 6503);
-    PERFORM haf_stats_app.prepare_batch_custom_json_ops(6500, 6503);
+    PERFORM haf_stats_app.prepare_batch_authored_ops(_first, _last);
+    PERFORM haf_stats_app.prepare_batch_custom_json_ops(_first, _last);
 
     SELECT count(*) INTO _n FROM (
         (SELECT * FROM ci_shared_authored_ops EXCEPT ALL SELECT * FROM haf_stats_batch_authored_ops)
@@ -208,8 +239,8 @@ BEGIN
         (SELECT * FROM haf_stats_batch_authored_ops EXCEPT ALL SELECT * FROM ci_shared_authored_ops)
     ) AS d;
     SELECT count(*) INTO _rows FROM ci_shared_authored_ops;
-    IF _n <> 0 OR _rows = 0 THEN
-        RAISE EXCEPTION 'FAIL: the parted authored_ops stage (% rows) differs from prepare_batch_authored_ops in % rows', _rows, _n;
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: %-%: the parted authored_ops stage (% rows) differs from prepare_batch_authored_ops in % rows', _first, _last, _rows, _n;
     END IF;
 
     SELECT count(*) INTO _n FROM (
@@ -217,10 +248,9 @@ BEGIN
         UNION ALL
         (SELECT * FROM haf_stats_batch_exact_rc EXCEPT ALL SELECT * FROM ci_shared_exact_rc)
     ) AS d;
-    -- Some transaction of the fixture is split between several ops.
     SELECT count(*) INTO _rows FROM ci_shared_exact_rc;
-    IF _n <> 0 OR _rows <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6500 AND 6503 AND rc_cost IS NOT NULL) THEN
-        RAISE EXCEPTION 'FAIL: the parted exact_rc stage (% rows) differs from prepare_batch_exact_rc in % rows, or splits no transaction', _rows, _n;
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: %-%: the parted exact_rc stage (% rows) differs from prepare_batch_exact_rc in % rows', _first, _last, _rows, _n;
     END IF;
 
     SELECT count(*) INTO _n FROM (
@@ -228,11 +258,73 @@ BEGIN
         UNION ALL
         (SELECT * FROM haf_stats_batch_custom_json_ops EXCEPT ALL SELECT * FROM ci_shared_custom_json_ops)
     ) AS d;
-    SELECT count(*) INTO _rows FROM ci_shared_custom_json_ops WHERE rc_exact IS NOT NULL;
-    IF _n <> 0 OR _rows = 0 THEN
-        RAISE EXCEPTION 'FAIL: the parted custom_json_ops stage (% rows with a share) differs from prepare_batch_custom_json_ops in % rows', _rows, _n;
+    SELECT count(*) INTO _rows FROM ci_shared_custom_json_ops;
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: %-%: the parted custom_json_ops stage (% rows) differs from prepare_batch_custom_json_ops in % rows', _first, _last, _rows, _n;
     END IF;
-    RAISE NOTICE 'the authored_ops, exact_rc and custom_json_ops stages staged in % parts hold prepare_batch_*''s rows', _parts;
+
+    -- Each part's sub-range, as stage_shared_batch splits the range.
+    RETURN QUERY
+    SELECT k, k_from, k_to,
+           (SELECT count(*) FROM ci_shared_authored_ops AS a
+            WHERE a.op_id >= hafd.operation_id(k_from, 0) AND a.op_id < hafd.operation_id(k_to + 1, 0)),
+           (SELECT count(*) FROM ci_shared_exact_rc AS e
+            WHERE e.op_id >= hafd.operation_id(k_from, 0) AND e.op_id < hafd.operation_id(k_to + 1, 0)),
+           (SELECT count(*) FROM ci_shared_custom_json_ops AS c
+            WHERE c.op_id >= hafd.operation_id(k_from, 0) AND c.op_id < hafd.operation_id(k_to + 1, 0)
+              AND c.rc_exact IS NOT NULL)
+    FROM generate_series(0, _parts - 1) AS k
+    CROSS JOIN LATERAL (VALUES (_first + _blocks * k / _parts, _first + _blocks * (k + 1) / _parts - 1)) AS r (k_from, k_to);
+END;
+$fn$;
+
+DO $readers$
+DECLARE
+    _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _p RECORD;
+    _exact BIGINT;
+BEGIN
+    -- UNEVEN: every part's sub-range has rows of each stage, from the transactions at its edges,
+    -- and the shares split the multi-op transactions with a recorded cost.
+    _exact := 0;
+    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6630, 6636) LOOP
+        IF _p.part_from > _p.part_to OR _p.authored_ops = 0 OR _p.exact_rc = 0 OR _p.custom_json_ops = 0 THEN
+            RAISE EXCEPTION 'FAIL: uneven: part % (blocks %-%) staged % authored_ops, % exact_rc and % custom_json_ops rows with a share; none may be empty',
+                _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc, _p.custom_json_ops;
+        END IF;
+        _exact := _exact + _p.exact_rc;
+    END LOOP;
+    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6630 AND 6636 AND rc_cost IS NOT NULL) THEN
+        RAISE EXCEPTION 'FAIL: uneven: the % exact_rc rows of 6630-6636 split no transaction', _exact;
+    END IF;
+    RAISE NOTICE 'uneven: authored_ops, exact_rc and custom_json_ops staged in % parts of 1, 2, 2 and 2 blocks hold prepare_batch_*''s rows', _parts;
+
+    -- PART A BLOCK: every block has authored ops, and some transaction is split between several
+    -- ops.
+    _exact := 0;
+    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6500, 6503) LOOP
+        IF _p.part_from <> _p.part_to OR _p.authored_ops = 0 OR _p.exact_rc = 0 THEN
+            RAISE EXCEPTION 'FAIL: a part a block: part % (blocks %-%) staged % authored_ops and % exact_rc rows',
+                _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc;
+        END IF;
+        _exact := _exact + _p.exact_rc;
+    END LOOP;
+    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6500 AND 6503 AND rc_cost IS NOT NULL) THEN
+        RAISE EXCEPTION 'FAIL: a part a block: the % exact_rc rows of 6500-6503 split no transaction', _exact;
+    END IF;
+    RAISE NOTICE 'a part a block: authored_ops, exact_rc and custom_json_ops staged in % parts hold prepare_batch_*''s rows', _parts;
+
+    -- EMPTY PARTS: parts 0 and 2 have no block, so no row; 1 and 3 a block each, with rows of
+    -- each stage.
+    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6502, 6503) LOOP
+        IF (_p.part IN (0, 2)) <> (_p.part_from > _p.part_to)
+           OR (_p.part IN (0, 2)) <> (_p.authored_ops + _p.exact_rc + _p.custom_json_ops = 0)
+           OR (_p.part IN (1, 3) AND (_p.authored_ops = 0 OR _p.exact_rc = 0 OR _p.custom_json_ops = 0)) THEN
+            RAISE EXCEPTION 'FAIL: empty parts: part % (blocks %-%) staged % authored_ops, % exact_rc and % custom_json_ops rows with a share',
+                _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc, _p.custom_json_ops;
+        END IF;
+    END LOOP;
+    RAISE NOTICE 'empty parts: authored_ops, exact_rc and custom_json_ops staged in % parts, two of them empty, hold prepare_batch_*''s rows', _parts;
 END;
 $readers$;
 
