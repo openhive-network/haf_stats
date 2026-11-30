@@ -728,7 +728,7 @@ def test_every_retention_that_failed_is_raised_together() -> None:
     c.process(driver_conn(db), 10001, 20000)
     gate.set()
     db.massive = False
-    with pytest.raises(ExceptionGroup) as raised:
+    with pytest.raises(parallel.RetentionsFailed) as raised:
         c.process(driver_conn(db), 20001, 20001)
     assert [str(e) for e in raised.value.exceptions] == [
         "injected failure in the daily retention of 1..10000",

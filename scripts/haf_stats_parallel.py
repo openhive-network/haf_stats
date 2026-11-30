@@ -134,6 +134,15 @@ class _Cursor(Protocol):
     def fetchone(self) -> Any: ...
 
 
+class RetentionsFailed(Exception):
+    """Several daily retentions failed: each, in batch order, in `exceptions`. Not the builtin
+    BaseExceptionGroup, which the image's Python 3.10 lacks."""
+
+    def __init__(self, exceptions: list[BaseException]) -> None:
+        super().__init__(f"{len(exceptions)} daily retentions failed")
+        self.exceptions = tuple(exceptions)
+
+
 class _Staged(NamedTuple):
     first_block: int
     last_block: int
@@ -359,7 +368,7 @@ class ParallelCoordinator:
             self._finished_retentions(wait_all=True)
         # Whatever a retention raised: the caller turns it into the process's exit status.
         except Exception as e:
-            for failure in e.exceptions if isinstance(e, BaseExceptionGroup) else (e,):
+            for failure in e.exceptions if isinstance(e, RetentionsFailed) else (e,):
                 self._log(f"a daily retention failed: {str(failure).strip()}")
             return False
         return True
@@ -375,7 +384,7 @@ class ParallelCoordinator:
         if len(failed) == 1:
             raise failed[0]
         if failed:
-            raise BaseExceptionGroup(f"{len(failed)} daily retentions failed", failed)
+            raise RetentionsFailed(failed)
 
     def _run_retention(self, params: Mapping[str, str], first_block: int, last_block: int) -> None:
         """The range's daily retention, committed on the retention's worker connection."""
