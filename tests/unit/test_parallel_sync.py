@@ -3,22 +3,26 @@ fake database; and the wiring in scripts/process_blocks.sh that hands it to the 
 
 What the fake stands in for is only the SQL interface the coordinator drives
 (begin_parallel_range, processor_groups, shared_batch_stage_levels, stage_shared_batch,
-shared_batch_complete, process_processor_group, finish_parallel_range, process_blocks). Whether
-those functions keep the batch all-or-nothing in PostgreSQL is the synced lane's check
+shared_batch_complete, process_processor_group, finish_parallel_range, process_parallel_retention,
+process_blocks). Whether those functions keep the batch all-or-nothing in PostgreSQL is the synced
+lane's check
 (tests/ci_parallel_sync_equality.sh); this file checks that the coordinator calls them so that
 it can: the batch staged in level order and committed on a worker connection before any group
 starts, unless the previous batch staged exactly its range ahead, beside its own groups; the
 groups dealt out to at most `parallelism` worker connections and each committed there, every
 worker connection's work for a batch sent in one round trip, the batch finished on the driver's
 connection only after every group committed, never after a failure, each batch's line naming
-the group times finish_parallel_range returned and the longest of them and the staging, and
-live ranges left to the single-session procedure.
+the group times finish_parallel_range returned and the longest of them and the staging, each
+batch's daily retention committed on a connection of its own after its groups, one batch's after
+another and without the batch waiting for it, and live ranges left to the single-session
+procedure once every retention has finished.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import queue
 import subprocess
 import sys
 import threading
@@ -74,8 +78,18 @@ class FakeDb:
         fail_session_lock: bool = False,
         stage_delay: float = 0.0,
         barrier_stage_steps: tuple[str, ...] = ("slot",),
+        fail_retention_from: int | None = None,  # fails once
     ) -> None:
         self.massive = massive
+        # The daily retention of a batch from this first block fails once.
+        self.fail_retention_from = fail_retention_from
+        # A batch's daily retention waits on its first block's event, when there is one.
+        self.retention_gates: dict[int, threading.Event] = {}
+        # Each retention's first block as it starts.
+        self.retention_started: queue.SimpleQueue[int] = queue.SimpleQueue()
+        self.retentions_running = 0
+        self.retentions_overlapped = False
+        self.retained: list[str] = []
         # Staging steps that wait on their barrier, for ranges from barrier_stage_from on (any
         # range without it).
         self.step_barriers: dict[str, threading.Barrier] = {}
@@ -128,7 +142,7 @@ class FakeCursor:
         elif sql == "ROLLBACK":
             db.record(self.conn.name, f"rollback {self.conn.pending}")
             self.conn.pending = None
-        elif "stage_shared_batch" in sql or "process_processor_group" in sql:
+        elif "stage_shared_batch" in sql or "process_processor_group" in sql or "process_parallel_retention" in sql:
             self.row = self.conn.run_query(sql, list(params))
         elif "finish_parallel_range" in sql:
             db.record(self.conn.name, f"finish {params[0]}..{params[1]}")
@@ -188,6 +202,11 @@ class FakeConn:
             elif statement == "COMMIT":
                 self.commit()
                 row = None
+            elif "process_parallel_retention" in statement:
+                assert self.pending == "", "the daily retention outside its BEGIN block"
+                first, last = params[:2]
+                del params[:2]
+                self.retain(first, last)
             elif "shared_batch_complete" in statement:
                 assert self.pending is None, "the staging check inside a transaction"
                 first, last = params[:2]
@@ -200,6 +219,24 @@ class FakeConn:
                 self.execute_one(statement, name, first, last)
         assert not params, "parameters left over"
         return row
+
+    def retain(self, first: int, last: int) -> None:
+        db = self.db
+        self.pending = f"retention {first}..{last}"
+        db.record(self.name, f"retention {first}..{last}")
+        with db.lock:
+            db.retentions_running += 1
+            db.retentions_overlapped |= db.retentions_running > 1
+        try:
+            db.retention_started.put(first)
+            if first in db.retention_gates:
+                assert db.retention_gates[first].wait(timeout=10), "the retention's gate was never opened"
+            if db.fail_retention_from is not None and first >= db.fail_retention_from:
+                db.fail_retention_from = None
+                raise FakeDbError(f"injected failure in the daily retention of {first}..{last}")
+        finally:
+            with db.lock:
+                db.retentions_running -= 1
 
     def execute_one(self, statement: str, name: str, first: int, last: int) -> None:
         db = self.db
@@ -237,6 +274,8 @@ class FakeConn:
                     step, blocks = self.pending.removeprefix("stage ").split(" ")
                     first, last = blocks.split("..")
                     self.db.staged.append((step, int(first), int(last)))
+            elif self.pending.startswith("retention "):
+                self.db.retained.append(self.pending.removeprefix("retention "))
             else:
                 self.db.committed.append(self.pending)
         self.db.record(self.name, f"commit {self.pending}")
@@ -281,7 +320,7 @@ def test_a_massive_range_runs_every_group_on_workers_and_finishes_after_all_comm
     assert sorted(db.committed) == sorted(GROUPS)
 
     finish = db.log.index(("driver", "finish 101..10100"))
-    last_commit = max(i for i, (_, e) in enumerate(db.log) if e.startswith("commit ") and "stage" not in e)
+    last_commit = max(i for i, (_, e) in enumerate(db.log) if e.startswith("commit ") and e.split(" ")[1] in GROUPS)
     assert finish > last_commit, "the batch was finished before every group had committed"
     assert ("driver", "begin") in db.log[:1]
     assert not any(e.startswith("process_blocks") for _, e in db.log)
@@ -318,7 +357,7 @@ def test_the_next_range_is_staged_ahead_beside_the_groups() -> None:
 
     assert sorted(db.committed) == sorted(GROUPS * 2)
     assert [step for step, *blocks in db.staged if blocks == [10001, 20000]] == STAGE_STEPS
-    assert db.opened <= len(GROUPS) + 1
+    assert db.opened <= len(GROUPS) + 2
 
 
 def test_a_batch_staged_ahead_starts_its_groups_at_once() -> None:
@@ -439,7 +478,7 @@ def test_a_staging_that_took_long_splits_the_next_into_a_round_trip_per_level() 
     # Staged ahead completely: the second batch did not stage its range again.
     assert [e for _, e in db.log].count("stage slot 10001..20000") == 1
     assert sorted(db.committed) == sorted(GROUPS * 2)
-    assert db.opened <= 4 + len(OPS_PARTS)
+    assert db.opened <= 4 + len(OPS_PARTS) + 1
 
 
 def test_the_pool_runs_every_group_beside_the_widest_level_staged_ahead() -> None:
@@ -454,7 +493,7 @@ def test_the_pool_runs_every_group_beside_the_widest_level_staged_ahead() -> Non
 
     assert sorted(db.committed) == sorted(GROUPS * 2)
     assert sorted(step for step, *blocks in db.staged if blocks == [10001, 20000]) == sorted(STAGE_STEPS)
-    assert db.opened <= len(GROUPS) + len(OPS_PARTS)
+    assert db.opened <= len(GROUPS) + len(OPS_PARTS) + 1
 
 
 def test_a_split_staging_ahead_starts_the_next_batch_at_once() -> None:
@@ -533,16 +572,16 @@ def test_the_groups_run_at_once() -> None:
     db = FakeDb(barrier=threading.Barrier(len(GROUPS), timeout=10))
     coordinator(db, parallelism=len(GROUPS)).process(driver_conn(db), 1, 10000)
     assert sorted(db.committed) == sorted(GROUPS)
-    assert len(GROUPS) <= db.opened <= len(GROUPS) + 1
+    assert len(GROUPS) <= db.opened <= len(GROUPS) + 2
 
 
-def test_no_more_connections_than_the_parallelism_and_one_for_staging_ahead() -> None:
+def test_no_more_connections_than_the_parallelism_one_for_staging_ahead_and_one_for_retention() -> None:
     db = FakeDb()
     c = coordinator(db, parallelism=2)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
     c.process(driver_conn(db), 20001, 30000)
-    assert db.opened <= 2 + 1
+    assert db.opened <= 2 + 1 + 1
     assert sorted(db.committed) == sorted(GROUPS * 3)
 
 
@@ -564,6 +603,123 @@ def test_the_retry_after_a_failure_runs_the_batch_again() -> None:
     db.fail_group = None
     c.process(driver_conn(db), 101, 10100)
     assert ("driver", "finish 101..10100") in db.log
+
+
+def _gate(db: FakeDb, first_block: int) -> threading.Event:
+    db.retention_gates[first_block] = threading.Event()
+    return db.retention_gates[first_block]
+
+
+def _retention_connections(db: FakeDb) -> set[str]:
+    return {n for n, e in db.log if e.startswith("retention ")}
+
+
+def test_the_daily_retention_runs_after_the_groups_on_a_connection_of_its_own_and_the_batch_does_not_wait() -> None:
+    # The retention is held until after the batch has finished: had the batch waited for it,
+    # process() would not return.
+    db = FakeDb()
+    gate = _gate(db, 101)
+    c = coordinator(db)
+    c.process(driver_conn(db), 101, 10100)
+    assert db.retention_started.get(timeout=10) == 101
+    assert ("driver", "finish 101..10100") in db.log
+    assert db.retained == []
+    gate.set()
+    c.process(driver_conn(db), 10101, 20100)
+    c.process(driver_conn(db), 20101, 30100)
+    db.massive = False
+    c.process(driver_conn(db), 30101, 30101)
+
+    assert db.retained == ["101..10100", "10101..20100", "20101..30100"]
+    [connection] = _retention_connections(db)
+    assert connection != "driver"
+    assert not any(e.startswith(("group ", "stage ")) for n, e in db.log if n == connection), \
+        "the retention's connection ran a group or a staging step"
+    started = db.log.index((connection, "retention 101..10100"))
+    group_commits = [e for _, e in db.log[:started] if e.startswith("commit ") and e.split(" ")[1] in GROUPS]
+    assert len(group_commits) == len(GROUPS), "the retention started before every group of its batch committed"
+    assert sorted(db.committed) == sorted(GROUPS * 3)
+
+
+def test_the_batches_retentions_run_one_after_another_in_batch_order() -> None:
+    # The first batch's retention is held while two more batches finish: theirs wait behind it.
+    db = FakeDb()
+    gate = _gate(db, 1)
+    c = coordinator(db)
+    for first in (1, 10001, 20001):
+        c.process(driver_conn(db), first, first + 9999)
+    assert db.retention_started.get(timeout=10) == 1
+    assert db.retained == []
+    gate.set()
+    db.massive = False
+    c.process(driver_conn(db), 30001, 30001)
+
+    assert [db.retention_started.get(timeout=10) for _ in range(2)] == [10001, 20001]
+    assert db.retained == ["1..10000", "10001..20000", "20001..30000"]
+    assert not db.retentions_overlapped
+
+
+def test_a_live_range_waits_for_the_retentions_still_running() -> None:
+    db = FakeDb()
+    gate = _gate(db, 1)
+    c = coordinator(db)
+    c.process(driver_conn(db), 1, 10000)
+    db.massive = False
+    threading.Timer(0.2, gate.set).start()
+    c.process(driver_conn(db), 10001, 10001)
+
+    [connection] = _retention_connections(db)
+    assert db.log.index((connection, "commit retention 1..10000")) < db.log.index(("driver", "process_blocks (10001,10001)"))
+
+
+def test_a_failed_retention_is_raised_by_the_next_call_after_it_finished() -> None:
+    # The first batch's retention fails once the second batch has finished, which therefore does
+    # not raise it. The second batch's retention is held until the first's has failed: then the
+    # third batch raises the failure before it runs anything, and its range is delivered again.
+    db = FakeDb(fail_retention_from=1)
+    first_gate, second_gate = _gate(db, 1), _gate(db, 10001)
+    c = coordinator(db)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+    first_gate.set()
+    assert [db.retention_started.get(timeout=10) for _ in range(2)] == [1, 10001]
+    begin = len(db.log)
+    with pytest.raises(FakeDbError, match="injected failure in the daily retention of 1..10000"):
+        c.process(driver_conn(db), 20001, 30000)
+    assert not any(e.startswith(("group ", "finish")) for _, e in db.log[begin:])
+    assert any(e == "rollback retention 1..10000" for _, e in db.log)
+
+    second_gate.set()
+    c.process(driver_conn(db), 20001, 30000)
+    db.massive = False
+    c.process(driver_conn(db), 30001, 30001)
+    assert db.retained == ["10001..20000", "20001..30000"]
+    assert ("driver", "finish 20001..30000") in db.log
+    assert len(_retention_connections(db)) == 1, "the retention's connection rolled back but was replaced"
+
+
+def test_a_failed_retention_is_raised_by_the_live_range_that_waited_for_it(capsys: pytest.CaptureFixture[str]) -> None:
+    db = FakeDb(fail_retention_from=1)
+    c = coordinator(db)
+    c.process(driver_conn(db), 1, 10000)
+    db.massive = False
+    with pytest.raises(FakeDbError, match="injected failure in the daily retention of 1..10000"):
+        c.process(driver_conn(db), 10001, 10001)
+    assert not any(e.startswith("process_blocks") for _, e in db.log)
+    assert "haf_stats_parallel: daily retention of blocks 1..10000, failed: injected failure" in capsys.readouterr().out
+
+    c.process(driver_conn(db), 10001, 10001)
+    assert ("driver", "process_blocks (10001,10001)") in db.log
+
+
+def test_a_batch_whose_group_failed_sends_no_retention() -> None:
+    db = FakeDb(fail_group="users")
+    c = coordinator(db)
+    with pytest.raises(FakeDbError, match="injected failure in users"):
+        c.process(driver_conn(db), 101, 10100)
+    db.massive = False
+    c.process(driver_conn(db), 101, 101)
+    assert not any(e.startswith("retention ") for _, e in db.log)
 
 
 def test_a_live_range_goes_to_the_single_session_procedure() -> None:

@@ -66,6 +66,7 @@ function haf_stats_app.process_daily_retention(_first_block integer, _last_block
 function haf_stats_app.process_financial(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_network_custom_json(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_network_ops(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_parallel_retention(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_processor_group(_group text, _first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_witness_blocks(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.processor_group_from(_group text, _first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -103,6 +104,7 @@ function haf_stats_app.resolve_dapp_name(_json_id text) | owner=haf_stats_owner 
 function haf_stats_app.retire_post_engagement() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.roll_up_account_custom_json(_keep date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.roll_up_account_custom_json_accounts(_keep date, _lo_id integer, _hi_id integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.run_daily_retention(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.run_deferred_engagement_refresh() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.run_deferred_rollup_refreshes() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.run_deferred_rollup_refreshes_past_massive() | owner=haf_stats_owner | secdef=false | acl=<default>

@@ -909,10 +909,23 @@ a dense batch.
 
 Each group commits its writes together with a row in `haf_stats_app.processor_group_progress`.
 The driver's transaction moves the HAF context only after every group has committed. That
-transaction runs `process_daily_retention`, deletes the progress rows and records the batch.
+transaction deletes the progress rows and records the batch.
 If a group fails, or the process dies mid-batch, the context stays before the batch and the
 batch is delivered again. Groups that already applied it skip it, so nothing is counted twice.
 The single-session path honours the same rows, so switching back to `1` after a crash is safe.
+
+The batch's `process_daily_retention` also runs once every group has committed, but not in the
+driver's transaction ([#175](https://gitlab.syncad.com/hive/haf_stats/-/issues/175)). About once a
+month of chain time it moves a month of `active_users_daily` and `account_custom_json_daily` rows
+into the rollups. On steem-20, from about 58M blocks on, that took 120 to 280 s, and the whole sync
+waited for it. Now it is sent to a worker connection of its own
+(`haf_stats_app.process_parallel_retention`), in a transaction of its own, and the batch finishes
+without waiting for it. The batches' retentions run one after another, in batch order. A
+retention touches only days that no later batch writes. Each call catches up on what an earlier
+call did not commit, so the tables end as the single-session path leaves them. A failed retention
+is raised by the next batch, which is then delivered again. Before a live range, the coordinator
+waits for every retention still running, and then `process_blocks` runs the live batch's own
+retention, as it always has.
 
 Each batch is staged once for all its groups
 ([#145](https://gitlab.syncad.com/hive/haf_stats/-/issues/145)). The batch's operations, authored
