@@ -288,7 +288,9 @@ $$;
 -- starts from (process_active_users): everything before it is processed and refreshed, or
 -- recorded for a deferred refresh, which the prune restates first. Called after every processor,
 -- because the rc_exact backfill restages the batch's temp tables for the day it fills. Returns at
--- once while the window has not moved, which is every call but about one a month.
+-- once while the window has not moved, which is every call but about one a month. The parallel
+-- massive sync runs it in a transaction of its own, beside the next batches
+-- (process_parallel_retention, db/haf_stats_app.sql).
 -- ---------------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS haf_stats_app.process_daily_retention;

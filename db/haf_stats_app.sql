@@ -564,8 +564,29 @@ $$;
 -- Otherwise it makes process_blocks' preparations and returns TRUE. finish_parallel_range
 -- raises unless every group has applied the range, so the driver's commit -- which moves the
 -- HAF context -- can only follow a fully applied batch; then it does what process_block_range
--- does after its groups, and records the batch as process_blocks does. It returns each group's
--- seconds from its progress row, {"financial": .., ...}, which the caller logs. Neither commits.
+-- does after its groups but the daily retention, and records the batch as process_blocks does. It
+-- returns each group's seconds from its progress row, {"financial": .., ...}, which the caller
+-- logs. Neither commits.
+--
+-- process_parallel_retention is the batch's daily retention (run_daily_retention,
+-- db/process_block_range.sql), which the caller sends to a connection of its own once every group
+-- has committed, in a transaction of its own, the batches' one after another in batch order. The
+-- batch does not wait for it: about once a month of chain time it moves a month of daily rows
+-- into the rollups, minutes on the dense blocks (#175). It may run beside the driver's commit and
+-- the next batches because:
+--   * it reads and writes only days before _keep (daily_retention_keep_from), and the weeks and
+--     months that end within a week of it. _keep is at least daily_retention_days (7 or more)
+--     before the batch's first day, so those days are all applied by the time it runs, and no
+--     later batch writes them: the groups write the same tables, but only their batch's days;
+--   * the one row both write, process_active_users' deferred_rollup_refreshes row, is only read
+--     by a group once it records an earlier day than the group's (defer_rollup_refresh), and the
+--     retention moves it up only to _keep, before any day a later batch records;
+--   * each call catches up on what the calls before it left undone (daily_retention_floor), so
+--     one that does not commit -- a failure, which the caller raises on the next batch, or a crash
+--     -- leaves its work to a later batch's: a massive one's, or a live one's, which process_blocks
+--     runs in the batch's transaction once the caller has waited for every one still running;
+--   * the rows move in the transaction that moves the floor, so a reader of the tables sees them
+--     before a call or after it, never between.
 -- ---------------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS haf_stats_app.begin_parallel_range;
@@ -585,8 +606,6 @@ BEGIN
     PERFORM haf_stats_app.require_content_source(_first_block, _last_block);
     -- Session-scoped, as process_blocks sets it; process_blocks restores it outside massive sync.
     PERFORM set_config('synchronous_commit', 'off', FALSE);
-    -- process_daily_retention, which runs in this transaction, defers its refreshes too.
-    PERFORM haf_stats_app.prepare_rollup_refreshes(TRUE);
     RETURN TRUE;
 END;
 $$;
@@ -615,6 +634,24 @@ BEGIN
     PERFORM haf_stats_app.finish_block_range(_first_block, _last_block);
     UPDATE haf_stats_app.app_status SET last_processed_block = _last_block;
     RETURN COALESCE(_seconds, '{}'::JSONB);
+END;
+$$;
+
+DROP FUNCTION IF EXISTS haf_stats_app.process_parallel_retention;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_parallel_retention(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET search_path = pg_catalog, haf_stats_app, public
+AS $$
+BEGIN
+    -- The massive-sync durability trade the groups make: a retention a crash loses is redone by
+    -- a later batch's.
+    PERFORM set_config('synchronous_commit', 'off', TRUE);
+    PERFORM haf_stats_app.prepare_rollup_refreshes(TRUE);
+    PERFORM haf_stats_app.run_daily_retention(_first_block, _last_block);
 END;
 $$;
 
