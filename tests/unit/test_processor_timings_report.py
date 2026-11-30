@@ -301,12 +301,12 @@ def test_a_phase_line_without_group_times_still_makes_the_batch_parallel(tmp_pat
                                                                  "summed_seconds": 1.0}
 
 
-def _parted(lines: list[str], seconds: list[float]) -> list[str]:
-    """The batch with its prepare_batch_ops line replaced by one per part of the ops stage, part k
+def _parted(lines: list[str], seconds: list[float], step: str = "prepare_batch_ops") -> list[str]:
+    """The batch with its ``step`` line replaced by one per part of the stage the step loads, part k
     at ``seconds[k]``."""
     out = []
     for line in lines:
-        if '"step": "prepare_batch_ops"' in line:
+        if f'"step": "{step}"' in line:
             record = json.loads(line.split("haf_stats_processor_timing ", 1)[1])
             out += [_line("haf_stats_processor_timing", {**record, "seconds": s, "shard": part})
                     for part, s in enumerate(seconds)]
@@ -315,28 +315,28 @@ def _parted(lines: list[str], seconds: list[float]) -> list[str]:
     return out
 
 
-def test_the_ops_parts_of_a_split_staging_count_as_the_slowest(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("step", sorted(report_script.STAGING_STEPS))
+def test_the_parts_of_a_split_staging_count_as_the_slowest(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], step: str) -> None:
     # The first batch's staging took one round trip, so its parts ran one after another; the
     # second's took one per level, so its parts ran at once.
     bound: tuple[float, dict[str, float | None]] = (2.5, {"custom_json_0": 3.0, "network": 0.5})
-    lines = (_parted(_batch(1, 1_000_000, 1.0), [0.25, 0.25, 0.5, 0.25])
+    lines = (_parted(_batch(1, 1_000_000, 1.0), [0.25, 0.25, 0.5, 0.25], step)
              + [_phases(1, 1_000_000, bound=bound, levels=[1.4])]
-             + _parted(_batch(1_000_001, 2_000_000, 1.0), [0.5, 2.0, 1.0, 0.75])
+             + _parted(_batch(1_000_001, 2_000_000, 1.0), [0.5, 2.0, 1.0, 0.75], step)
              + [_phases(1_000_001, 2_000_000, bound=bound, levels=[0.1, 2.1, 0.3])])
     rc, out = _run(tmp_path, lines)
 
     assert rc == 0
     report = json.loads(out.read_text(encoding="utf-8"))
-    assert [b["seconds"]["prepare_batch_ops"] for b in report["per_million"]] == [1.25, 2.0]
-    assert report["processors"]["prepare_batch_ops"]["seconds"] == 3.25
-    assert report["processors"]["prepare_batch_ops"]["calls"] == 2
+    assert [b["seconds"][step] for b in report["per_million"]] == [1.25, 2.0]
+    assert report["processors"][step]["seconds"] == 3.25
+    assert report["processors"][step]["calls"] == 2
     assert report["processing_seconds"] == 3.25 + 2.0 * (len(PROCESSORS) - 1)
-    assert report["concurrent_parts"]["prepare_batch_ops"] == {"batches": 1, "wall_seconds": 2.0,
-                                                               "summed_seconds": 4.25}
+    assert report["concurrent_parts"] == {step: {"batches": 1, "wall_seconds": 2.0, "summed_seconds": 4.25}}
     table = capsys.readouterr().out
-    assert re.search(r"^prepare_batch_ops +3\.25 +.* +2 +1\.25 +2\.00$", table, re.M)
-    assert ("(prepare_batch_ops: in the 1 batches whose staging was split, the slowest of its parts, which ran"
+    assert re.search(rf"^{step} +3\.25 +.* +2 +1\.25 +2\.00$", table, re.M)
+    assert (f"({step}: in the 1 batches whose staging was split, the slowest of its parts, which ran"
             " at once: 2.00s wall, 4.25s summed over the parts)") in table
 
 
