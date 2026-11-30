@@ -43,10 +43,11 @@ About once a month of chain time it moves a month of daily rows into the rollups
 dense blocks took 1 to 5 minutes in the driver's transaction while the whole sync waited (#175).
 The batches' retentions run on one thread, one after another in batch order. One that failed is
 logged, and raised by the next call once it has finished, so that call's range is delivered again
-and its retention catches up on the failed one's work. A range outside massive sync first waits
-for every retention still running, so process_blocks, which runs the range's own, finds them
-committed. At exit the interpreter waits for the thread to run what it was given, as it does for
-every executor's.
+and its retention catches up on the failed one's work; when several have failed by then, every one
+is raised, together. A range outside massive sync first waits for every retention still running,
+so process_blocks, which runs the range's own, finds them committed. When the driver exits, as it
+does once it reaches --stop-at-block, the retentions still running are waited for, and if any of
+them failed each is logged and the process exits with status 1, whatever the driver returned.
 
 A worker connection gets everything it runs for a batch in one round trip: the staging, or its
 share of the groups, as one query string of BEGIN; SELECT ...; COMMIT blocks, on a connection in
@@ -99,6 +100,7 @@ backend whose process is gone. A worker connection that cannot take the lock is 
 
 from __future__ import annotations
 
+import atexit
 import datetime
 import json
 import os
@@ -350,16 +352,30 @@ class ParallelCoordinator:
         self._executor = ThreadPoolExecutor(max_workers=workers + 1 + widest, thread_name_prefix="haf_stats_group")
         self._retention = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haf_stats_retention")
 
+    def wait_for_retentions(self) -> bool:
+        """Waits for every daily retention still running; whether none of them failed. Each one that
+        failed is logged."""
+        try:
+            self._finished_retentions(wait_all=True)
+        # Whatever a retention raised: the caller turns it into the process's exit status.
+        except Exception as e:
+            for failure in e.exceptions if isinstance(e, BaseExceptionGroup) else (e,):
+                self._log(f"a daily retention failed: {str(failure).strip()}")
+            return False
+        return True
+
     def _finished_retentions(self, wait_all: bool) -> None:
         """Forgets the retentions that have finished, after waiting for every one when `wait_all`,
-        and raises the first of them that failed."""
+        and raises those that failed: the one, or a group of all of them, in batch order."""
         if wait_all:
             wait(self._retentions)
         finished = [f for f in self._retentions if f.done()]
         self._retentions = [f for f in self._retentions if f not in finished]
-        failed = next((e for e in (f.exception() for f in finished) if e is not None), None)
-        if failed is not None:
-            raise failed
+        failed = [e for e in (f.exception() for f in finished) if e is not None]
+        if len(failed) == 1:
+            raise failed[0]
+        if failed:
+            raise BaseExceptionGroup(f"{len(failed)} daily retentions failed", failed)
 
     def _run_retention(self, params: Mapping[str, str], first_block: int, last_block: int) -> None:
         """The range's daily retention, committed on the retention's worker connection."""
@@ -529,6 +545,18 @@ def _worker_connection_params(conn: _Connection) -> dict[str, str]:
 
 
 _coordinator: ParallelCoordinator | None = None
+
+
+def _exit_after_retentions() -> None:
+    """At interpreter exit: waits for the daily retentions still running, and ends the process with
+    status 1 if any of them failed. An exception raised here would only be printed, the exit status
+    left as the driver returned it."""
+    if _coordinator is not None and not _coordinator.wait_for_retentions():
+        sys.stdout.flush()
+        os._exit(1)
+
+
+atexit.register(_exit_after_retentions)
 
 
 def process_blocks(conn: _Connection, first_block: int, last_block: int) -> None:

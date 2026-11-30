@@ -41,7 +41,12 @@
 #             the batch again, stages the rest;
 #   serial    the same failures and partial batch, with the staging kept, then resumed at
 #             parallelism 1: the single-session process_block_range skips what the groups
-#             and shards have applied.
+#             and shards have applied. Before the failure, from the sync's start, a session of
+#             its own holds the daily retention's lock (run_daily_retention), so every batch's
+#             retention waits on it, open, while later batches' groups apply; it is released
+#             only once three more batches have committed past the first block whose day moves
+#             the retention window past the first block's month, so the retentions it held have
+#             rows to move, which they then move beside the batches after them.
 #
 # The three run at once, each on its own clone, its output kept in OUT_DIR/<name>.out and
 # printed once all three are done. Then every haf_stats table's checksum
@@ -126,10 +131,82 @@ sync_single() {
     psql "$haf_url/$single" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$out/single.checksums"
 }
 
+# DB OUT: holds the daily retention's lock (run_daily_retention, db/process_block_range.sql) on a
+# session of its own until three batches have committed past the first block whose day moves the
+# retention window past block 1's month, then releases it. Fails, releasing it, if no retention
+# waited for it, if the retention floor moved while it was held, or if the context did not move
+# for 300 s, as when a group waits for the held retention. Run in the background, from before the
+# sync: wait_for_retention_hold returns once the lock is held.
+hold_retention() {
+    psql "$haf_url/$1?application_name=ci_retention_hold" -X -v ON_ERROR_STOP=on -At > "$2" 2>&1 <<SQL
+SET ROLE haf_stats_owner;
+SELECT pg_advisory_lock(hashtext('haf_stats_app.process_daily_retention'));
+DO \$hold\$
+DECLARE
+    _key BIGINT := hashtext('haf_stats_app.process_daily_retention')::BIGINT & 4294967295;
+    _floor DATE := (SELECT f.kept_from FROM haf_stats_app.daily_retention_floor AS f WHERE f.daily_table = 'active_users_daily');
+    _moves INT;
+    _at INT;
+    _prev INT;
+    _batches INT := 0;
+    _waited BOOLEAN := FALSE;
+    _since TIMESTAMPTZ := clock_timestamp();
+BEGIN
+    SELECT MIN(b.num) INTO _moves FROM hafd.blocks AS b
+    WHERE b.created_at::DATE >= (SELECT (DATE_TRUNC('month', b1.created_at) + INTERVAL '1 month')::DATE + c.daily_retention_days
+                                 FROM hafd.blocks AS b1 CROSS JOIN haf_stats_app.app_config AS c WHERE b1.num = 1);
+    IF _moves IS NULL OR _moves >= $fail_block THEN
+        RAISE EXCEPTION 'FAIL: the retention window first moves at block %, not before the failure at $fail_block', _moves;
+    END IF;
+    LOOP
+        _at := (SELECT s.last_processed_block FROM haf_stats_app.app_status AS s);
+        _waited := _waited OR EXISTS (
+            SELECT FROM pg_locks AS l
+            WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 AND l.objid::BIGINT = _key
+        );
+        IF _at IS DISTINCT FROM _prev THEN
+            IF _at >= _moves THEN
+                _batches := _batches + 1;
+            END IF;
+            _prev := _at;
+            _since := clock_timestamp();
+        END IF;
+        EXIT WHEN _batches > 3;
+        IF clock_timestamp() - _since > INTERVAL '300 seconds' THEN
+            RAISE EXCEPTION 'FAIL: the context stayed at block % for 300 s with the daily retention held', _at;
+        END IF;
+        COMMIT;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+    IF NOT _waited THEN
+        RAISE EXCEPTION 'FAIL: no daily retention waited for the held lock up to block %', _at;
+    END IF;
+    IF (SELECT f.kept_from FROM haf_stats_app.daily_retention_floor AS f WHERE f.daily_table = 'active_users_daily') IS DISTINCT FROM _floor THEN
+        RAISE EXCEPTION 'FAIL: the retention floor moved while every retention was held';
+    END IF;
+    RAISE NOTICE 'the daily retention was held, a retention waiting, while the batches committed to block %, past block % where the window moves', _at, _moves;
+END;
+\$hold\$;
+SELECT pg_advisory_unlock(hashtext('haf_stats_app.process_daily_retention'));
+SQL
+}
+
+wait_for_retention_hold() {
+    local held
+    for _ in $(seq 150); do
+        held="$(q "$1" "SELECT COUNT(*) FROM pg_locks AS l JOIN pg_stat_activity AS a USING (pid)
+                        WHERE a.application_name = 'ci_retention_hold' AND l.locktype = 'advisory' AND l.granted")" || return 1
+        [ "$held" = 1 ] && return 0
+        sleep 0.2
+    done
+    echo "the daily retention's lock was not held in 30 s"
+    return 1
+}
+
 # NAME DB RESUME_PARALLELISM CRASH: the failure, the partial batch, with CRASH=crash the emulated
 # crash, split staging and a failed staging step, and the resume, then the checksums.
 fail_and_resume() {
-    local name="$1" db="$2" resume_parallelism="$3" crash="$4" log="$out/$1.log" t0=$SECONDS split=""
+    local name="$1" db="$2" resume_parallelism="$3" crash="$4" log="$out/$1.log" t0=$SECONDS split="" holder="" hold_log="$out/$1-retention-hold.log"
     [ "$crash" != crash ] || split=0
     local fail_day day_start state at rows continuing network shard shards context batch_end half left staged
     fail_day="$(q "$db" "SELECT created_at::DATE FROM hafd.blocks WHERE num = $fail_block")" || return 1
@@ -169,8 +246,21 @@ fail_and_resume() {
         EXECUTE FUNCTION haf_stats_app.ci_fail_shard_once();
     " >/dev/null || return 1
 
+    if [ "$crash" != crash ]; then
+        hold_retention "$db" "$hold_log" & holder=$!
+        wait_for_retention_hold "$db" || { kill "$holder"; cat "$hold_log"; return 1; }
+    fi
     if sync_to_stop "$db" "$log" 4 "$split"; then
+        [ -z "$holder" ] || kill "$holder"
         echo "FAIL: $name: the parallel sync passed the injected failure"; return 1
+    fi
+    if [ -n "$holder" ]; then
+        wait "$holder" || { echo "FAIL: $name: the daily retention held beside later batches:"; cat "$hold_log"; return 1; }
+        grep "the daily retention was held" "$hold_log"
+        # The held retentions moved the window past block 1's month once released.
+        [ "$(q "$db" "SELECT f.kept_from > DATE_TRUNC('month', b.created_at) FROM haf_stats_app.daily_retention_floor AS f
+                      CROSS JOIN hafd.blocks AS b WHERE f.daily_table = 'active_users_daily' AND b.num = 1")" = t ] \
+            || { echo "FAIL: $name: the daily retentions held beside later batches did not move the window once released"; return 1; }
     fi
     grep -q "ci: injected network group failure" "$log" \
         || { echo "FAIL: $name: the parallel sync stopped, but not on the injected failure:"; tail -40 "$log"; return 1; }

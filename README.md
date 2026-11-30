@@ -892,7 +892,8 @@ batch's processors run in eight groups (`haf_stats_app.processor_groups()`, desc
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
 logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than eight
-adds nothing, because there are eight groups. One more connection stages the next batch (below).
+adds nothing, because there are eight groups. Staging the next batch takes up to eight more
+connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
 ([#166](https://gitlab.syncad.com/hive/haf_stats/-/issues/166)), `custom_json_0` to
@@ -922,10 +923,15 @@ waited for it. Now it is sent to a worker connection of its own
 (`haf_stats_app.process_parallel_retention`), in a transaction of its own, and the batch finishes
 without waiting for it. The batches' retentions run one after another, in batch order. A
 retention touches only days that no later batch writes. Each call catches up on what an earlier
-call did not commit, so the tables end as the single-session path leaves them. A failed retention
-is raised by the next batch, which is then delivered again. Before a live range, the coordinator
-waits for every retention still running, and then `process_blocks` runs the live batch's own
-retention, as it always has.
+call did not commit, so the tables end as the single-session path leaves them: the CI sync
+(`tests/ci_parallel_sync_equality.sh`) holds every retention open, on the retention's lock, while
+the batches go on past the first month the retention window moves, and the tables still equal the
+single-session sync's. A failed retention is raised by the next batch, which is then delivered
+again; when several failed by then, all of them are raised together. Before a live range, the
+coordinator waits for every retention still running, and then `process_blocks` runs the live
+batch's own retention, as it always has. When the driver exits, as it does at `--stop-at-block`,
+the retentions still running are waited for, and if any of them failed each is logged and the
+process exits with status 1.
 
 Each batch is staged once for all its groups
 ([#145](https://gitlab.syncad.com/hive/haf_stats/-/issues/145)). The batch's operations, authored
@@ -1019,7 +1025,10 @@ last level. Each reads only its sub-range's ops, through a view of the ops table
 op ids, and the `exact_rc_<k>` step then joins that sub-range's custom_json ops to its shares;
 each stage is analyzed and marked complete by the part that commits last, as the ops stage is. A
 transaction lies in one block, so splitting the range by blocks changes no share and no signer,
-and the rows equal the single-session path's (`tests/ci_shared_ops_parts_equality.sql`). The
+and the rows equal the single-session path's (`tests/ci_shared_ops_parts_equality.sql`), on parts
+of a block each, of uneven sizes with multi-op transactions at their edges, and empty parts; with
+the parts on connections of their own committing out of order, each stage is marked complete once
+(`tests/ci_shared_ops_parts_connections.sql`). The
 staging is then the ops level plus the slowest part of the last level, each part about a quarter
 of its stage's work plus a scan of the ops table; the ops level, which every part reads, is what
 remains of the staging's bound. Each part times its step on its own (`prepare_batch_ops`,

@@ -14,8 +14,9 @@ worker connection's work for a batch sent in one round trip, the batch finished 
 connection only after every group committed, never after a failure, each batch's line naming
 the group times finish_parallel_range returned and the longest of them and the staging, each
 batch's daily retention committed on a connection of its own after its groups, one batch's after
-another and without the batch waiting for it, and live ranges left to the single-session
-procedure once every retention has finished.
+another and without the batch waiting for it, every one that failed raised, and live ranges left
+to the single-session procedure once every retention has finished; and that the process, when the
+driver exits, waits for the retentions and exits with status 1 if one failed.
 """
 
 from __future__ import annotations
@@ -80,11 +81,13 @@ class FakeDb:
         fail_session_lock: bool = False,
         stage_delay: float = 0.0,
         barrier_stage_steps: tuple[str, ...] = ("slot",),
-        fail_retention_from: int | None = None,  # fails once
+        fail_retention_from: int | None = None,
+        retention_failures: int = 1,
     ) -> None:
         self.massive = massive
-        # The daily retention of a batch from this first block fails once.
+        # The daily retentions of the first retention_failures batches from this first block fail.
         self.fail_retention_from = fail_retention_from
+        self.retention_failures = retention_failures
         # A batch's daily retention waits on its first block's event, when there is one.
         self.retention_gates: dict[int, threading.Event] = {}
         # Each retention's first block as it starts.
@@ -234,7 +237,9 @@ class FakeConn:
             if first in db.retention_gates:
                 assert db.retention_gates[first].wait(timeout=10), "the retention's gate was never opened"
             if db.fail_retention_from is not None and first >= db.fail_retention_from:
-                db.fail_retention_from = None
+                db.retention_failures -= 1
+                if db.retention_failures == 0:
+                    db.fail_retention_from = None
                 raise FakeDbError(f"injected failure in the daily retention of {first}..{last}")
         finally:
             with db.lock:
@@ -711,6 +716,80 @@ def test_a_failed_retention_is_raised_by_the_live_range_that_waited_for_it(capsy
 
     c.process(driver_conn(db), 10001, 10001)
     assert ("driver", "process_blocks (10001,10001)") in db.log
+
+
+def test_every_retention_that_failed_is_raised_together() -> None:
+    # Both batches' retentions fail, the first held until the second batch has finished: the live
+    # range that waits for them raises both, in batch order.
+    db = FakeDb(fail_retention_from=1, retention_failures=2)
+    gate = _gate(db, 1)
+    c = coordinator(db)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+    gate.set()
+    db.massive = False
+    with pytest.raises(ExceptionGroup) as raised:
+        c.process(driver_conn(db), 20001, 20001)
+    assert [str(e) for e in raised.value.exceptions] == [
+        "injected failure in the daily retention of 1..10000",
+        "injected failure in the daily retention of 10001..20000",
+    ]
+    assert all(isinstance(e, FakeDbError) for e in raised.value.exceptions)
+    assert not any(e.startswith("process_blocks") for _, e in db.log)
+
+
+def test_waiting_for_the_retentions_logs_each_that_failed(capsys: pytest.CaptureFixture[str]) -> None:
+    db = FakeDb(fail_retention_from=10001, retention_failures=2)
+    gate = _gate(db, 1)
+    c = coordinator(db)
+    for first in (1, 10001, 20001):
+        c.process(driver_conn(db), first, first + 9999)
+    threading.Timer(0.2, gate.set).start()
+    capsys.readouterr()
+
+    assert c.wait_for_retentions() is False
+    assert db.retained == ["1..10000"]
+    out = capsys.readouterr().out
+    assert "haf_stats_parallel: a daily retention failed: injected failure in the daily retention of 10001..20000" in out
+    assert "haf_stats_parallel: a daily retention failed: injected failure in the daily retention of 20001..30000" in out
+    # Each is raised once: waiting again finds nothing left.
+    assert c.wait_for_retentions() is True
+
+
+_EXITING_DRIVER = """
+import atexit
+import sys
+import threading
+from tests.unit import test_parallel_sync as t
+
+db = t.FakeDb(fail_retention_from=int(sys.argv[1]), retention_failures=2)
+gate = t._gate(db, 1)
+t.parallel._coordinator = c = t.coordinator(db)
+for first in (1, 10001, 20001):
+    c.process(t.driver_conn(db), first, first + 9999)
+# The first batch's retention is still held when the driver returns, as at --stop-at-block.
+threading.Timer(0.5, gate.set).start()
+atexit.register(lambda: print("retained", " ".join(db.retained), flush=True))
+"""
+
+
+@pytest.mark.parametrize("fail_from,status,retained", [
+    pytest.param(10001, 1, "1..10000", id="two retentions failed"),
+    pytest.param(10 ** 9, 0, "1..10000 10001..20000 20001..30000", id="every retention committed"),
+])
+def test_the_process_waits_for_the_retentions_at_exit_and_fails_if_any_did(fail_from: int, status: int, retained: str) -> None:
+    result = subprocess.run([sys.executable, "-c", _EXITING_DRIVER, str(fail_from)], cwd=ROOT,
+                            env={**clean_env(), "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, timeout=30)
+    assert result.returncode == status, result.stdout + result.stderr
+    failed = [line for line in result.stdout.splitlines() if "a daily retention failed" in line]
+    if status:
+        assert [line.split("haf_stats_parallel: ", 1)[1] for line in failed] == [
+            "a daily retention failed: injected failure in the daily retention of 10001..20000",
+            "a daily retention failed: injected failure in the daily retention of 20001..30000",
+        ]
+    else:
+        assert failed == []
+    assert f"retained {retained}" in result.stdout.splitlines()
 
 
 def test_a_batch_whose_group_failed_sends_no_retention() -> None:

@@ -110,9 +110,10 @@ services:
       # process_active_users, which nothing else in this lane loads.
       - ../db/process_active_users.sql:/process_active_users.sql:ro
       - ../tests/ci_custom_json_batch_equality.sql:/ci_custom_json_batch_equality.sql:ro
-      # The shared staging's ops stage loaded in parts (#171), against the session-local staging.
+      # The shared staging's ops, authored_ops and exact_rc stages loaded in parts (#171, #172),
+      # against the session-local staging.
       - ../tests/ci_shared_ops_parts_equality.sql:/ci_shared_ops_parts_equality.sql:ro
-      # ...and its parts on connections of their own, committing out of order, and a batch of
+      # ...and their parts on connections of their own, committing out of order, and a batch of
       # fewer blocks than parts.
       - ../tests/ci_shared_ops_parts_connections.sql:/ci_shared_ops_parts_connections.sql:ro
       # A massive-sync-sized batch of HAF op ids that collide under hashint8: process_active_users'
