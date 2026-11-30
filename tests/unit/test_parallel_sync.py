@@ -40,9 +40,11 @@ SCRIPT = ROOT / "scripts" / "haf_stats_parallel.py"
 PROCESS_BLOCKS = ROOT / "scripts" / "process_blocks.sh"
 
 GROUPS = ["financial", "users", "content", "custom_json", "network"]
-# haf_stats_app.shared_batch_stage_levels(): the slot, the ops stage's parts, then the steps that read it.
+# haf_stats_app.shared_batch_stage_levels(): the slot, the ops stage's parts, then the parts of the
+# stages that read it.
 OPS_PARTS = [f"ops_{k}" for k in range(4)]
-STAGE_LEVELS = [["slot"], OPS_PARTS, ["authored_ops", "exact_rc"]]
+READER_PARTS = [f"{stage}_{k}" for stage in ("authored_ops", "exact_rc") for k in range(4)]
+STAGE_LEVELS = [["slot"], OPS_PARTS, READER_PARTS]
 STAGE_STEPS = [step for level in STAGE_LEVELS for step in level]
 
 
@@ -409,17 +411,17 @@ def test_the_range_staged_ahead_is_as_long_as_the_longest_batch() -> None:
 
 
 def test_a_failed_staging_ahead_is_logged_and_the_batch_stages_itself(capsys: pytest.CaptureFixture[str]) -> None:
-    db = FakeDb(fail_stage="authored_ops", fail_stage_from=10001)
+    db = FakeDb(fail_stage="authored_ops_1", fail_stage_from=10001)
     c = coordinator(db, parallelism=4)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
 
-    assert ("authored_ops", 10001, 20000) in db.staged
+    assert ("authored_ops_1", 10001, 20000) in db.staged
     assert sorted(db.committed) == sorted(GROUPS * 2)
     assert ("driver", "finish 10001..20000") in db.log
     out = capsys.readouterr().out
     assert (f"haf_stats_parallel: batch staging ahead {', '.join(STAGE_STEPS)}, blocks 10001..20000, failed: "
-            "injected failure in staging step authored_ops") in out
+            "injected failure in staging step authored_ops_1") in out
 
 
 def _staging_round_trips(db: FakeDb, blocks: str) -> list[list[tuple[str, str]]]:
@@ -450,7 +452,7 @@ def test_a_quick_staging_sends_every_step_in_one_round_trip() -> None:
 def test_a_staging_that_took_long_splits_the_next_into_a_round_trip_per_level() -> None:
     # The first batch's staging is in one round trip; it took longer than the threshold, so the
     # staging ahead sends the slot step, then the four ops parts at once on four connections, then
-    # authored_ops and exact_rc at once on two: each step of a level waits on its level's barrier
+    # the four parts each of authored_ops and exact_rc at once on eight: each step of a level waits on its level's barrier
     # until the others have started.
     # The barriers are set before the first batch, whose staging ahead of the second's range runs
     # beside its groups and may still be running when it returns.
@@ -467,33 +469,32 @@ def test_a_staging_that_took_long_splits_the_next_into_a_round_trip_per_level() 
     assert all(len(trip) == 1 for trip in trips), "a split level sent two steps on one connection"
     parts, readers = trips[:len(OPS_PARTS)], trips[len(OPS_PARTS):]
     assert sorted(step for [(_, step)] in parts) == OPS_PARTS
-    assert sorted(step for [(_, step)] in readers) == ["authored_ops", "exact_rc"]
+    assert sorted(step for [(_, step)] in readers) == READER_PARTS
     assert len({conn for [(conn, _)] in parts}) == len(OPS_PARTS), "the ops parts shared a connection"
-    assert len({conn for [(conn, _)] in readers}) == 2, "the level's steps shared a connection"
+    assert len({conn for [(conn, _)] in readers}) == len(READER_PARTS), "the level's steps shared a connection"
     slot_commit = db.log.index((slot[0][0], "commit stage slot 10001..20000"))
     assert all(slot_commit < _first(db, f"stage {part} 10001..20000") for part in OPS_PARTS)
     last_part_commit = max(db.log.index((conn, f"commit stage {part} 10001..20000")) for [(conn, part)] in parts)
-    assert last_part_commit < _first(db, "stage authored_ops 10001..20000")
-    assert last_part_commit < _first(db, "stage exact_rc 10001..20000")
+    assert all(last_part_commit < _first(db, f"stage {step} 10001..20000") for step in READER_PARTS)
     # Staged ahead completely: the second batch did not stage its range again.
     assert [e for _, e in db.log].count("stage slot 10001..20000") == 1
     assert sorted(db.committed) == sorted(GROUPS * 2)
-    assert db.opened <= 4 + len(OPS_PARTS) + 1
+    assert db.opened <= 4 + len(READER_PARTS) + 1
 
 
 def test_the_pool_runs_every_group_beside_the_widest_level_staged_ahead() -> None:
-    # The five groups and the four ops parts of the next range wait until all nine are running
-    # together: the pool must hold a thread for each group, one for the staging ahead, which waits
-    # on its shares, and one for each step of the widest level.
-    db = FakeDb(barrier=threading.Barrier(len(GROUPS) + len(OPS_PARTS), timeout=10), barrier_stage_from=10001,
-                barrier_stage_steps=tuple(OPS_PARTS))
+    # The five groups and the eight parts of the next range's last level wait until all thirteen
+    # are running together: the pool must hold a thread for each group, one for the staging ahead,
+    # which waits on its shares, and one for each step of the widest level.
+    db = FakeDb(barrier=threading.Barrier(len(GROUPS) + len(READER_PARTS), timeout=10), barrier_stage_from=10001,
+                barrier_stage_steps=tuple(READER_PARTS))
     c = coordinator(db, parallelism=len(GROUPS), split_staging_seconds=0)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
 
     assert sorted(db.committed) == sorted(GROUPS * 2)
     assert sorted(step for step, *blocks in db.staged if blocks == [10001, 20000]) == sorted(STAGE_STEPS)
-    assert db.opened <= len(GROUPS) + len(OPS_PARTS) + 1
+    assert db.opened <= len(GROUPS) + len(READER_PARTS) + 1
 
 
 def test_a_split_staging_ahead_starts_the_next_batch_at_once() -> None:
@@ -510,13 +511,13 @@ def test_a_split_staging_ahead_starts_the_next_batch_at_once() -> None:
 
 
 def test_a_failed_step_of_a_split_level_keeps_the_others_and_the_retry_stages_the_rest() -> None:
-    db = FakeDb(fail_stage="exact_rc")
+    db = FakeDb(fail_stage="exact_rc_2")
     c = coordinator(db, split_staging_seconds=0)
-    with pytest.raises(FakeDbError, match="injected failure in staging step exact_rc"):
+    with pytest.raises(FakeDbError, match="injected failure in staging step exact_rc_2"):
         c.process(driver_conn(db), 101, 10100)
 
-    assert sorted(step for step, *_ in db.staged) == sorted(s for s in STAGE_STEPS if s != "exact_rc")
-    assert any(e == "rollback stage exact_rc 101..10100" for _, e in db.log)
+    assert sorted(step for step, *_ in db.staged) == sorted(s for s in STAGE_STEPS if s != "exact_rc_2")
+    assert any(e == "rollback stage exact_rc_2 101..10100" for _, e in db.log)
     assert not any(e.startswith(("group ", "finish")) for _, e in db.log)
 
     c.process(driver_conn(db), 101, 10100)
@@ -526,16 +527,16 @@ def test_a_failed_step_of_a_split_level_keeps_the_others_and_the_retry_stages_th
 
 
 def test_a_failed_split_staging_ahead_is_logged_and_the_batch_stages_itself(capsys: pytest.CaptureFixture[str]) -> None:
-    db = FakeDb(fail_stage="authored_ops", fail_stage_from=10001)
+    db = FakeDb(fail_stage="authored_ops_1", fail_stage_from=10001)
     c = coordinator(db, split_staging_seconds=0)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
 
-    assert ("authored_ops", 10001, 20000) in db.staged
+    assert ("authored_ops_1", 10001, 20000) in db.staged
     assert ("driver", "finish 10001..20000") in db.log
     out = capsys.readouterr().out
-    assert ("haf_stats_parallel: batch staging ahead authored_ops, blocks 10001..20000, failed: "
-            "injected failure in staging step authored_ops") in out
+    assert ("haf_stats_parallel: batch staging ahead authored_ops_1, blocks 10001..20000, failed: "
+            "injected failure in staging step authored_ops_1") in out
 
 
 def test_groups_sharing_a_connection_each_commit_on_their_own() -> None:

@@ -57,7 +57,7 @@ a round trip to the server is slow.
 Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it does in the
 dense blocks from about 57M on, the next staging runs each level's steps at once instead, each on
 a worker connection of its own: a round trip per level, and a connection for each step of the
-widest level (the ops stage's parts) while it runs. Each step still commits on its own, so a
+widest level (the parts of authored_ops and exact_rc) while it runs. Each step still commits on its own, so a
 failed step leaves the steps that committed, on its connection or another, to be reused when the
 range is staged again. The value is a number of seconds; 0 splits every staging.
 
