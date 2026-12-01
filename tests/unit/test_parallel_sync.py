@@ -2,13 +2,14 @@
 fake database; and the wiring in scripts/process_blocks.sh that hands it to the driver.
 
 What the fake stands in for is only the SQL interface the coordinator drives
-(begin_parallel_range, processor_groups, shared_batch_stage_levels, stage_shared_batch,
+(begin_parallel_range, processor_groups, shared_batch_stage_levels, shared_batch_stage_chains,
+stage_shared_batch,
 shared_batch_complete, process_processor_group, finish_parallel_range, process_parallel_retention,
 process_blocks). Whether those functions keep the batch all-or-nothing in PostgreSQL is the synced
 lane's check
 (tests/ci_parallel_sync_equality.sh); this file checks that the coordinator calls them so that
-it can: the batch staged in level order and committed on a worker connection before any group
-starts, unless the previous batch staged exactly its range ahead, beside its own groups; the
+it can: the batch staged in level order, or once split in chains that each wait only for their
+own ops part, and committed on a worker connection before any group starts, unless the previous batch staged exactly its range ahead, beside its own groups; the
 groups dealt out to at most `parallelism` worker connections and each committed there, every
 worker connection's work for a batch sent in one round trip, the batch finished on the driver's
 connection only after every group committed, never after a failure, each batch's line naming
@@ -47,6 +48,8 @@ OPS_PARTS = [f"ops_{k}" for k in range(4)]
 READER_PARTS = [f"{stage}_{k}" for stage in ("authored_ops", "exact_rc") for k in range(4)]
 STAGE_LEVELS = [["slot"], OPS_PARTS, READER_PARTS]
 STAGE_STEPS = [step for level in STAGE_LEVELS for step in level]
+# haf_stats_app.shared_batch_stage_chains(): ops part k, then the parts k of the stages that read it.
+STAGE_CHAINS = [[[f"ops_{k}"], [f"authored_ops_{k}", f"exact_rc_{k}"]] for k in range(4)]
 
 
 def _load() -> ModuleType:
@@ -83,8 +86,10 @@ class FakeDb:
         barrier_stage_steps: tuple[str, ...] = ("slot",),
         fail_retention_from: int | None = None,
         retention_failures: int = 1,
+        stage_chains: list[list[list[str]]] | None = None,
     ) -> None:
         self.massive = massive
+        self.stage_chains = STAGE_CHAINS if stage_chains is None else stage_chains
         # The daily retentions of the first retention_failures batches from this first block fail.
         self.fail_retention_from = fail_retention_from
         self.retention_failures = retention_failures
@@ -139,7 +144,7 @@ class FakeCursor:
             self.conn.db.record(self.conn.name, "begin")
             self.row = (db.massive,)
         elif "processor_groups(), haf_stats_app.shared_batch_stage_levels()" in sql:
-            self.row = (list(GROUPS), [list(level) for level in STAGE_LEVELS])
+            self.row = (list(GROUPS), [list(level) for level in STAGE_LEVELS], db.stage_chains)
         elif sql == parallel.SESSION_LOCK_SQL:
             db.record(self.conn.name, "session lock")
             if db.fail_session_lock:
@@ -454,16 +459,19 @@ def test_a_quick_staging_sends_every_step_in_one_round_trip() -> None:
         assert [step for _, step in trip] == STAGE_STEPS
 
 
-def test_a_staging_that_took_long_splits_the_next_into_a_round_trip_per_level() -> None:
+def test_a_staging_that_took_long_splits_the_next_into_chains_of_a_round_trip_per_level() -> None:
     # The first batch's staging is in one round trip; it took longer than the threshold, so the
-    # staging ahead sends the slot step, then the four ops parts at once on four connections, then
-    # the four parts each of authored_ops and exact_rc at once on eight: each step of a level waits on its level's barrier
-    # until the others have started.
+    # staging ahead sends the slot step, then a chain per ops part: ops part k on a connection of
+    # its own, then the parts k of authored_ops and exact_rc at once on two more. Each pair waits
+    # on its barrier until both have started; chain 3's pair waits with ops part 0, so had the
+    # chains waited for every ops part, as a barrier between the levels would, that barrier would
+    # break.
     # The barriers are set before the first batch, whose staging ahead of the second's range runs
     # beside its groups and may still be running when it returns.
     db = FakeDb(stage_delay=0.05, barrier_stage_from=10001)
-    for level in STAGE_LEVELS[1:]:
-        db.step_barriers |= dict.fromkeys(level, threading.Barrier(len(level), timeout=10))
+    for k in range(3):
+        db.step_barriers |= dict.fromkeys([f"authored_ops_{k}", f"exact_rc_{k}"], threading.Barrier(2, timeout=10))
+    db.step_barriers |= dict.fromkeys(["ops_0", "authored_ops_3", "exact_rc_3"], threading.Barrier(3, timeout=10))
     c = coordinator(db, split_staging_seconds=0.02)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
@@ -472,15 +480,17 @@ def test_a_staging_that_took_long_splits_the_next_into_a_round_trip_per_level() 
     slot, *trips = _staging_round_trips(db, "10001..20000")
     assert [step for _, step in slot] == ["slot"]
     assert all(len(trip) == 1 for trip in trips), "a split level sent two steps on one connection"
-    parts, readers = trips[:len(OPS_PARTS)], trips[len(OPS_PARTS):]
-    assert sorted(step for [(_, step)] in parts) == OPS_PARTS
-    assert sorted(step for [(_, step)] in readers) == READER_PARTS
-    assert len({conn for [(conn, _)] in parts}) == len(OPS_PARTS), "the ops parts shared a connection"
-    assert len({conn for [(conn, _)] in readers}) == len(READER_PARTS), "the level's steps shared a connection"
+    assert sorted(step for [(_, step)] in trips) == sorted(OPS_PARTS + READER_PARTS)
     slot_commit = db.log.index((slot[0][0], "commit stage slot 10001..20000"))
     assert all(slot_commit < _first(db, f"stage {part} 10001..20000") for part in OPS_PARTS)
-    last_part_commit = max(db.log.index((conn, f"commit stage {part} 10001..20000")) for [(conn, part)] in parts)
-    assert all(last_part_commit < _first(db, f"stage {step} 10001..20000") for step in READER_PARTS)
+    ops_conns = {conn for [(conn, step)] in trips if step in OPS_PARTS}
+    assert len(ops_conns) == len(OPS_PARTS), "the ops parts shared a connection"
+    for k in range(4):
+        part_commit = _first(db, f"commit stage ops_{k} 10001..20000")
+        readers = [(conn, step) for [(conn, step)] in trips if step in (f"authored_ops_{k}", f"exact_rc_{k}")]
+        assert len(readers) == 2 and all(part_commit < _first(db, f"stage {step} 10001..20000") for _, step in readers)
+        assert len({conn for conn, _ in readers}) == 2, f"the parts of chain {k}'s level shared a connection"
+    assert _first(db, "stage authored_ops_3 10001..20000") < _first(db, "commit stage ops_0 10001..20000")
     # Staged ahead completely: the second batch did not stage its range again.
     assert [e for _, e in db.log].count("stage slot 10001..20000") == 1
     assert sorted(db.committed) == sorted(GROUPS * 2)
@@ -529,6 +539,28 @@ def test_a_failed_step_of_a_split_level_keeps_the_others_and_the_retry_stages_th
     assert {step for step, *_ in db.staged} == set(STAGE_STEPS)
     assert sorted(db.committed) == sorted(GROUPS)
     assert ("driver", "finish 101..10100") in db.log
+
+
+def test_a_failed_ops_part_stops_its_chain_and_the_other_chains_complete() -> None:
+    db = FakeDb(fail_stage="ops_2")
+    c = coordinator(db, split_staging_seconds=0)
+    with pytest.raises(FakeDbError, match="injected failure in staging step ops_2"):
+        c.process(driver_conn(db), 101, 10100)
+
+    chain = {"ops_2", "authored_ops_2", "exact_rc_2"}
+    assert sorted(step for step, *_ in db.staged) == sorted(s for s in STAGE_STEPS if s not in chain)
+    assert not any(e.startswith(("stage authored_ops_2 ", "stage exact_rc_2 ")) for _, e in db.log)
+    assert not any(e.startswith(("group ", "finish")) for _, e in db.log)
+
+    c.process(driver_conn(db), 101, 10100)
+    assert {step for step, *_ in db.staged} == set(STAGE_STEPS)
+    assert sorted(db.committed) == sorted(GROUPS)
+
+
+def test_chains_that_are_not_the_later_levels_steps_are_refused() -> None:
+    db = FakeDb(stage_chains=STAGE_CHAINS[:-1])
+    with pytest.raises(RuntimeError, match="staging chains"):
+        coordinator(db).process(driver_conn(db), 101, 10100)
 
 
 def test_a_failed_split_staging_ahead_is_logged_and_the_batch_stages_itself(capsys: pytest.CaptureFixture[str]) -> None:
@@ -920,8 +952,8 @@ def test_every_massive_batch_reports_its_phases_and_group_times(capsys: pytest.C
 
 def test_the_phases_line_times_each_staging_round_trip(capsys: pytest.CaptureFixture[str]) -> None:
     # The first batch stages in one round trip, its ops parts one after another; it took longer
-    # than the threshold, so the second batch's range, staged ahead, takes a round trip per level,
-    # the ops level the slow one.
+    # than the threshold, so the second batch's range, staged ahead, is split: the slot's round
+    # trip, then each level's of the slowest chain, the ops parts' the slow one, at once.
     db = FakeDb(stage_delay=0.05)
     c = coordinator(db, split_staging_seconds=0.02)
     c.process(driver_conn(db), 1, 10000)
@@ -932,7 +964,7 @@ def test_the_phases_line_times_each_staging_round_trip(capsys: pytest.CaptureFix
     assert 0.05 * len(OPS_PARTS) <= whole <= first["stage_seconds"]
     slot, ops, level = second["stage_level_seconds"]
     assert ops >= 0.05 and 0 <= slot < 0.05 and 0 <= level < 0.05
-    assert slot + ops + level <= second["stage_seconds"]
+    assert slot + ops <= second["stage_seconds"] < 0.05 * len(OPS_PARTS)
 
 
 def test_staging_is_the_critical_part_when_no_group_takes_longer(capsys: pytest.CaptureFixture[str]) -> None:

@@ -10,20 +10,20 @@ Here, for one range:
     to CALL haf_stats_app.process_blocks, exactly as the driver would call it without this
     module, so live sync keeps the single-session path;
   * during massive sync the range is staged once for every group: the steps of
-    haf_stats_app.shared_batch_stage_levels(), in level order, each in a transaction of its own
-    that commits the staged rows (haf_stats_app.stage_shared_batch, db/process_block_range.sql,
-    "Shared batch staging"). Then the processor groups (haf_stats_app.processor_groups()) are
-    dealt out in call order to at most HAF_STATS_SYNC_PARALLELISM worker connections, which run
-    at once; a connection runs its groups one after another, each in a transaction of its own
-    that reads the shared staging and commits the group's writes with its progress row
-    (haf_stats_app.process_processor_group). Once every group has committed,
-    haf_stats_app.finish_parallel_range runs in the driver's transaction and the driver commits.
-    If a staging step or a group fails, the steps and groups after it on its connection do not
-    run, the first failure is raised once every connection has finished, the driver rolls its
-    transaction back, and the context stays before the range: the range is delivered again, the
-    staging steps that committed are reused and the groups that committed skip it. Staging
-    cannot run in the driver's transaction: the groups could not read it before that transaction
-    commits, and its commit is what moves the HAF context.
+    haf_stats_app.shared_batch_stage_levels(), in level order (or, once split, in the chains
+    below), each in a transaction of its own that commits the staged rows
+    (haf_stats_app.stage_shared_batch, db/process_block_range.sql, "Shared batch staging"). Then
+    the processor groups (haf_stats_app.processor_groups()) are dealt out in call order to at most
+    HAF_STATS_SYNC_PARALLELISM worker connections, which run at once; a connection runs its groups
+    one after another, each in a transaction of its own that reads the shared staging and commits
+    the group's writes with its progress row (haf_stats_app.process_processor_group). Once every
+    group has committed, haf_stats_app.finish_parallel_range runs in the driver's transaction and
+    the driver commits. If a staging step or a group fails, the steps and groups after it on its
+    connection do not run, the first failure is raised once every connection has finished, the
+    driver rolls its transaction back, and the context stays before the range: the range is
+    delivered again, the staging steps that committed are reused and the groups that committed
+    skip it. Staging cannot run in the driver's transaction: the groups could not read it before
+    that transaction commits, and its commit is what moves the HAF context.
 
 The staging is pipelined: while a batch's groups run, one more worker connection stages the
 range the next batch is likely to be -- as long as the longest range delivered so far, right
@@ -56,11 +56,17 @@ finish -- and one that was not on four, staging before the groups, which is what
 a round trip to the server is slow.
 
 Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it does in the
-dense blocks from about 57M on, the next staging runs each level's steps at once instead, each on
-a worker connection of its own: a round trip per level, and a connection for each step of the
-widest level (the parts of authored_ops and exact_rc) while it runs. Each step still commits on its own, so a
-failed step leaves the steps that committed, on its connection or another, to be reused when the
-range is staged again. The value is a number of seconds; 0 splits every staging.
+dense blocks from about 57M on, the next staging is split instead: the first level's steps (the
+slot) at once, then the chains of haf_stats_app.shared_batch_stage_chains() at once, each a round
+trip per level -- ops part k, then the parts k of authored_ops and exact_rc, which read only ops
+part k's blocks -- and each step of a chain's level on a worker connection of its own. A chain
+does not wait for the other chains' ops parts, so the staging takes about its slowest chain, not
+the slowest ops part plus the slowest part after it (#177). It holds a connection for each step
+running at once: at most two per chain, the eight parts of authored_ops and exact_rc, as many as
+the widest level held when the levels ran one after another. Each step still commits on its own,
+so a failed step leaves the steps that committed, on its connection or another, to be reused when
+the range is staged again; the steps after it in its chain do not run, those of the other chains
+do. The value is a number of seconds; 0 splits every staging.
 
 Each batch writes one line with the wall time of each of those four phases, as the driver
 measures the range processor's ("processed in"), and what bounds them:
@@ -74,7 +80,8 @@ measures the range processor's ("processed in"), and what bounds them:
 batch the query for the groups and staging steps. "staging" is the wait for the staging ahead
 and, when that did not stage the range, the batch's own staging. "stage_seconds" is how long
 staging the batch's range took, ahead or not, and "stage_level_seconds" each of its round trips':
-one per level of a split staging, a single one for all of them otherwise; "group_seconds" each
+a single one for all of them, or, for a split staging, the slot's, then each level's of its
+slowest chain at that level (so they may add up to more than "stage_seconds"); "group_seconds" each
 group's time on its worker connection (its haf_stats_app.processor_group_progress row, as
 finish_parallel_range returns them; a group that applied the batch in an earlier delivery
 reports that delivery's). A batch staged ahead takes the longer of its groups and the next
@@ -110,6 +117,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
@@ -126,6 +134,12 @@ _STAGE_SQL = "SELECT haf_stats_app.stage_shared_batch(%s, %s, %s)"
 _STAGED_SQL = "SELECT haf_stats_app.shared_batch_complete(%s, %s)"
 _GROUP_SQL = "SELECT haf_stats_app.process_processor_group(%s, %s, %s)"
 _RETENTION_SQL = "BEGIN; SELECT haf_stats_app.process_parallel_retention(%s, %s); COMMIT"
+
+
+# A staging round trip: the shares of steps sent at once, a worker connection each.
+_Shares = Sequence[Sequence[str]]
+# Round trips one after another, each starting once the one before it has committed.
+_Chain = Sequence[_Shares]
 
 
 class _Cursor(Protocol):
@@ -227,6 +241,7 @@ class ParallelCoordinator:
         self._executor: ThreadPoolExecutor | None = None
         self._group_shares: list[list[str]] | None = None
         self._stage_levels: list[list[str]] | None = None
+        self._stage_chains: list[list[list[str]]] | None = None
         # How long staging the last batch took.
         self._stage_seconds = 0.0
         self._out_lock = threading.Lock()
@@ -257,14 +272,14 @@ class ParallelCoordinator:
         else:
             own_staging_started = time.monotonic()
             _, level_seconds = self._stage(
-                params, "batch staging steps", self._stage_round_trips(), first_block, last_block
+                params, "batch staging steps", self._stage_phases(), first_block, last_block
             )
             stage_seconds = time.monotonic() - own_staging_started
         self._stage_seconds = stage_seconds
         groups_started = time.monotonic()
         self._batch_blocks = max(self._batch_blocks, last_block - first_block + 1)
         self._ahead = self._executor.submit(
-            self._stage_ahead, params, self._stage_round_trips(), last_block + 1, last_block + self._batch_blocks
+            self._stage_ahead, params, self._stage_phases(), last_block + 1, last_block + self._batch_blocks
         )
         self._run_at_once(params, "processor groups", _GROUP_SQL, self._group_shares, first_block, last_block)
         self._retentions.append(self._retention.submit(self._run_retention, params, first_block, last_block))
@@ -302,62 +317,91 @@ class ParallelCoordinator:
         `check`. Returns each share's value of `check` (None without one)."""
         if self._executor is None:
             raise RuntimeError("the coordinator has no executor")
-        futures = [
+        return _results([
             self._executor.submit(self._run_on_worker, params, kind, sql, names, first_block, last_block, check)
             for names in shares
-        ]
-        # Every share is waited for, failed or not, so no worker of this range is still running
-        # when the next phase starts, or when the driver rolls back and asks for the range again.
-        errors = [f.exception() for f in futures]
-        failed = next((e for e in errors if e is not None), None)
-        if failed is not None:
-            raise failed
-        return [f.result() for f in futures]
+        ])
 
-    def _stage_round_trips(self) -> list[list[list[str]]]:
-        """The staging's round trips, one after another: each the shares of steps sent at once,
-        a worker connection each. All the steps in one share while the last batch's staging was
-        quick; otherwise a round trip per level and a share per step."""
-        if self._stage_levels is None:
+    def _stage_phases(self) -> list[list[_Chain]]:
+        """The staging's phases, one after another, each the chains run at once. All the steps in
+        one share while the last batch's staging was quick; otherwise the first level's steps,
+        then the chains, each a round trip per level and a share per step."""
+        if self._stage_levels is None or self._stage_chains is None:
             raise RuntimeError("the coordinator has no staging steps")
         if self._stage_seconds < self._split_staging_seconds:
-            return [[[step for level in self._stage_levels for step in level]]]
-        return [[[step] for step in level] for level in self._stage_levels]
+            return [[[[[step for level in self._stage_levels for step in level]]]]]
+        first_level: _Chain = [[[step] for step in self._stage_levels[0]]]
+        return [[first_level], [[[[step] for step in level] for level in chain] for chain in self._stage_chains]]
 
     def _stage(
         self,
         params: Mapping[str, str],
         kind: str,
-        round_trips: Sequence[Sequence[Sequence[str]]],
+        phases: Sequence[Sequence[_Chain]],
         first_block: int,
         last_block: int,
         check: str | None = None,
     ) -> tuple[bool, tuple[float, ...]]:
-        """The staging steps for the range, round trip by round trip; then whether `check` found
-        the range staged, and each round trip's seconds. Every share of the last round trip runs
-        `check` after its own steps: the share whose check runs last sees what every share
+        """The staging steps for the range, phase by phase; then whether `check` found the range
+        staged, and each round trip's seconds: of a phase of several chains, each level's of the
+        slowest chain at that level. Every share of each chain's last round trip in the last phase
+        runs `check` after its own steps: the share whose check runs last sees what every share
         committed."""
+        if self._executor is None:
+            raise RuntimeError("the coordinator has no executor")
         complete: list[Any] = []
         seconds: list[float] = []
-        for i, shares in enumerate(round_trips):
-            final = i == len(round_trips) - 1
-            started = time.monotonic()
-            complete = self._run_at_once(
-                params, kind, _STAGE_SQL, shares, first_block, last_block, check if final else None
-            )
-            seconds.append(time.monotonic() - started)
+        for i, chains in enumerate(phases):
+            phase_check = check if i == len(phases) - 1 else None
+            if len(chains) == 1:
+                runs = [self._run_chain(params, kind, chains[0], first_block, last_block, phase_check)]
+            else:
+                runs = _results([
+                    self._executor.submit(self._run_chain, params, kind, chain, first_block, last_block, phase_check)
+                    for chain in chains
+                ])
+            complete = [value for values, _ in runs for value in values]
+            seconds += [max(level) for level in zip_longest(*(levels for _, levels in runs), fillvalue=0.0)]
         return any(complete), tuple(seconds)
 
+    def _run_chain(
+        self,
+        params: Mapping[str, str],
+        kind: str,
+        chain: _Chain,
+        first_block: int,
+        last_block: int,
+        check: str | None,
+    ) -> tuple[list[Any], list[float]]:
+        """The chain's round trips for the range, one after another; then each share's value of
+        `check`, which the last round trip runs, and each round trip's seconds. A failed round
+        trip raises, and the round trips after it do not run."""
+        values: list[Any] = []
+        seconds: list[float] = []
+        for i, shares in enumerate(chain):
+            started = time.monotonic()
+            values = self._run_at_once(
+                params, kind, _STAGE_SQL, shares, first_block, last_block, check if i == len(chain) - 1 else None
+            )
+            seconds.append(time.monotonic() - started)
+        return values, seconds
+
     def _prepare(self, cur: _Cursor) -> None:
-        cur.execute("SELECT haf_stats_app.processor_groups(), haf_stats_app.shared_batch_stage_levels()")
-        groups, levels = cur.fetchone()
+        cur.execute("SELECT haf_stats_app.processor_groups(), haf_stats_app.shared_batch_stage_levels(),"
+                    " haf_stats_app.shared_batch_stage_chains()")
+        groups, levels, chains = cur.fetchone()
         workers = min(self._parallelism, len(groups))
         # Dealt out in call order: connection i runs groups i, i + workers, ...
         self._group_shares = [list(groups[i::workers]) for i in range(workers)]
         self._stage_levels = [list(level) for level in levels]
-        # Beside the groups' threads, the staging ahead's, waiting on the threads of the shares it
-        # sends at once: one per step of a level at most.
-        widest = max(len(level) for level in self._stage_levels)
+        self._stage_chains = [[list(level) for level in chain] for chain in chains]
+        if (sorted(step for chain in self._stage_chains for level in chain for step in level)
+                != sorted(step for level in self._stage_levels[1:] for step in level)):
+            raise RuntimeError(f"the staging chains {chains} are not the steps of the levels after the first of {levels}")
+        # Beside the groups' threads, the staging ahead's, waiting on a thread per chain, each
+        # waiting on the threads of the shares it sends at once: the steps of its widest level.
+        chain_threads = len(self._stage_chains) + sum(max(len(level) for level in chain) for chain in self._stage_chains)
+        widest = max([len(level) for level in self._stage_levels] + [chain_threads])
         self._executor = ThreadPoolExecutor(max_workers=workers + 1 + widest, thread_name_prefix="haf_stats_group")
         self._retention = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haf_stats_retention")
 
@@ -412,13 +456,13 @@ class ParallelCoordinator:
     def _stage_ahead(
         self,
         params: Mapping[str, str],
-        round_trips: Sequence[Sequence[Sequence[str]]],
+        phases: Sequence[Sequence[_Chain]],
         first_block: int,
         last_block: int,
     ) -> _Staged | None:
         started = time.monotonic()
         complete, level_seconds = self._stage(
-            params, "batch staging ahead", round_trips, first_block, last_block, check=_STAGED_SQL
+            params, "batch staging ahead", phases, first_block, last_block, check=_STAGED_SQL
         )
         return _Staged(first_block, last_block, time.monotonic() - started, level_seconds) if complete else None
 
@@ -533,6 +577,18 @@ class ParallelCoordinator:
         with self._out_lock:
             sys.stdout.write(f"{ts} {lines[0]}\n" + "".join(f"    {extra}\n" for extra in lines[1:]))
             sys.stdout.flush()
+
+
+def _results(futures: Sequence[Future[Any]]) -> list[Any]:
+    """Each future's result, once every one has finished; the first one's exception, in order, if
+    any failed. Every one is waited for, failed or not, so no worker of this range is still
+    running when the next phase starts, or when the driver rolls back and asks for the range
+    again."""
+    errors = [f.exception() for f in futures]
+    failed = next((e for e in errors if e is not None), None)
+    if failed is not None:
+        raise failed
+    return [f.result() for f in futures]
 
 
 def _critical(stage_seconds: float, group_seconds: Mapping[str, float | None]) -> str:

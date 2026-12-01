@@ -10,13 +10,16 @@
 -- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172) from the parted ops table, against
 -- prepare_batch_authored_ops, prepare_batch_exact_rc and prepare_batch_custom_json_ops: every staged
 -- row must be the same, as a multiset, and each stage is complete only once its last part is in.
--- Over three ranges:
+-- Over four ranges:
 --
 --   UNEVEN       6630-6636, the parts of 1, 2, 2 and 2 blocks above, with a multi-op transaction
 --                with a recorded cost at each part's outer edges but the empty block 6633;
 --   PART A BLOCK the rcexact fixture's blocks 6500-6503 (tests/ci_setup.sql: single-op and
 --                multi-op transactions, custom_json ops with an id, signers with accounts);
---   EMPTY PARTS  its blocks 6502-6503, fewer blocks than parts: parts 0 and 2 load nothing.
+--   EMPTY PARTS  its blocks 6502-6503, fewer blocks than parts: parts 0 and 2 load nothing;
+--   CHAINED      6630-6635 staged as the chains of shared_batch_stage_chains() (#177), the last
+--                chain first: ops part k, then authored_ops' and exact_rc's part k, each before
+--                the ops parts of the chains after it, so the ops stage is not complete yet.
 --
 -- One transaction, rolled back.
 \set ON_ERROR_STOP on
@@ -107,6 +110,14 @@ BEGIN
        OR jsonb_array_length(_levels) <> 3 THEN
         RAISE EXCEPTION 'FAIL: the staging levels % are not the slot step, the % ops parts, then the parts of authored_ops and exact_rc', _levels, _parts;
     END IF;
+    IF haf_stats_app.shared_batch_stage_chains() <> (
+        SELECT jsonb_agg(jsonb_build_array(jsonb_build_array('ops_' || k),
+                                           jsonb_build_array('authored_ops_' || k, 'exact_rc_' || k)) ORDER BY k)
+        FROM generate_series(0, _parts - 1) AS k
+    ) THEN
+        RAISE EXCEPTION 'FAIL: the staging chains % are not ops part k, then authored_ops'' and exact_rc''s part k, for each of the % parts',
+            haf_stats_app.shared_batch_stage_chains(), _parts;
+    END IF;
 
     -- Only the exact part names are parts: another spelling of a part's number would mark a part
     -- twice and the ops stage complete before every part is in.
@@ -181,12 +192,13 @@ $parts$;
 
 
 -- Stages _first.._last's authored_ops and exact_rc parts, the last part first and the first part
--- last, after its slot step and ops parts (which find a range already staged so and stage nothing),
--- and fails unless each stage is marked complete only once its last part is in, and the three
--- stages then hold prepare_batch_authored_ops', prepare_batch_exact_rc's and
--- prepare_batch_custom_json_ops' rows for the range, as multisets. Returns each part's sub-range
+-- last, after its slot step and ops parts (which find a range already staged so and stage nothing);
+-- or, _chained, after its slot step only, each part k right after ops part k, as a chain of
+-- shared_batch_stage_chains(). Fails unless each stage is marked complete only once its last
+-- part is in, and the three stages then hold prepare_batch_authored_ops', prepare_batch_exact_rc's
+-- and prepare_batch_custom_json_ops' rows for the range, as multisets. Returns each part's sub-range
 -- and its staged rows of each stage (of custom_json_ops, those with a share).
-CREATE FUNCTION pg_temp.ci_readers_staged(_first INT, _last INT)
+CREATE FUNCTION pg_temp.ci_readers_staged(_first INT, _last INT, _chained BOOLEAN DEFAULT FALSE)
 RETURNS TABLE (part INT, part_from INT, part_to INT, authored_ops BIGINT, exact_rc BIGINT, custom_json_ops BIGINT)
 LANGUAGE plpgsql
 AS $fn$
@@ -208,21 +220,40 @@ BEGIN
     PERFORM haf_stats_app.stage_shared_batch('slot', _first, _last);
     SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
     WHERE m.stage = 'slot' AND m.first_block = _first AND m.last_block = _last;
-    FOR _part IN 0 .. _parts - 1 LOOP
-        PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
-    END LOOP;
-
     SELECT array_agg(k ORDER BY k DESC) INTO _order FROM generate_series(0, _parts - 1) AS k;
-    FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
+    IF _chained THEN
         FOREACH _part IN ARRAY _order LOOP
             IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
                        WHERE m.first_block = _first AND m.last_block = _last
-                         AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END)) THEN
-                RAISE EXCEPTION 'FAIL: %-%: the % stage was marked complete before part % was staged', _first, _last, _stage, _part;
+                         AND m.stage IN ('ops', 'authored_ops', 'exact_rc', 'custom_json_ops')) THEN
+                RAISE EXCEPTION 'FAIL: %-%: a stage was marked complete before chain % was staged', _first, _last, _part;
             END IF;
-            PERFORM haf_stats_app.stage_shared_batch(_stage || '_' || _part, _first, _last);
+            PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
+            -- Before the ops parts of the chains after this one: each reads only ops part k.
+            PERFORM haf_stats_app.stage_shared_batch('authored_ops_' || _part, _first, _last);
+            PERFORM haf_stats_app.stage_shared_batch('exact_rc_' || _part, _first, _last);
+            IF (SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
+                WHERE m.first_block = _first AND m.last_block = _last
+                  AND m.stage IN ('authored_ops_' || _part, 'exact_rc_' || _part)) <> 2 THEN
+                RAISE EXCEPTION 'FAIL: %-%: chain % did not mark its authored_ops and exact_rc parts', _first, _last, _part;
+            END IF;
         END LOOP;
-    END LOOP;
+    ELSE
+        FOR _part IN 0 .. _parts - 1 LOOP
+            PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
+        END LOOP;
+
+        FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
+            FOREACH _part IN ARRAY _order LOOP
+                IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
+                           WHERE m.first_block = _first AND m.last_block = _last
+                             AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END)) THEN
+                    RAISE EXCEPTION 'FAIL: %-%: the % stage was marked complete before part % was staged', _first, _last, _stage, _part;
+                END IF;
+                PERFORM haf_stats_app.stage_shared_batch(_stage || '_' || _part, _first, _last);
+            END LOOP;
+        END LOOP;
+    END IF;
     IF NOT haf_stats_app.shared_batch_complete(_first, _last) THEN
         RAISE EXCEPTION 'FAIL: blocks %-% are not staged complete after every part', _first, _last;
     END IF;
@@ -325,6 +356,13 @@ BEGIN
         END IF;
     END LOOP;
     RAISE NOTICE 'empty parts: authored_ops, exact_rc and custom_json_ops staged in % parts, two of them empty, hold prepare_batch_*''s rows', _parts;
+
+    -- CHAINED: parts of 1, 2, 1 and 2 blocks, part 2 the empty block 6633.
+    IF (SELECT sum(authored_ops) = 0 OR sum(exact_rc) = 0 OR sum(custom_json_ops) = 0
+        FROM pg_temp.ci_readers_staged(6630, 6635, TRUE)) THEN
+        RAISE EXCEPTION 'FAIL: chained: a stage of 6630-6635 is empty';
+    END IF;
+    RAISE NOTICE 'chained: authored_ops, exact_rc and custom_json_ops staged in % chains, each before the next chain''s ops part, hold prepare_batch_*''s rows', _parts;
 END;
 $readers$;
 
