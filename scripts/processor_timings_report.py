@@ -45,8 +45,14 @@ connection, and the step counts as their sum. The custom_json group's shards are
 of their own, so in a batch of the parallel path (one with a phase line) they ran on the worker
 connections at once -- with fewer connections than groups, a connection runs its shards one after
 another, and the slowest shard understates the step's wall time. A batch whose phase line has more
-than one staging round trip ("stage_level_seconds") had its staging split: the parts of each
-staging step ran at once, each on a connection of its own.
+than one staging round trip ("stage_level_seconds") had its staging split: after the slot, the
+staging's chains ran at once, chain k a round trip for ops part k and then one for the parts k of
+authored_ops and exact_rc, each part on a connection of its own. The ops parts started together;
+a reader part started once its own chain's ops part was in, so the parts of authored_ops or
+exact_rc overlap without starting at once, and their slowest part leaves out how much later
+than the others it may have started. Such a line's "stage_level_seconds" holds the
+slot's round trip, then the slowest ops part's and the slowest reader part's, possibly of
+different chains; "stage_chain_seconds", where logged, holds each chain's round trips.
 
 During massive sync the processors skip their refreshes and record them instead, and
 haf_stats_app.run_deferred_rollup_refreshes() runs each once afterwards
@@ -584,10 +590,10 @@ def summary_table(report: Mapping[str, Any]) -> str:
                  + "  ".join(f"{b['processing_seconds']:>9.2f}" for b in buckets))
     lines.append("(indented: refreshes, whose seconds are also in the processor above them)")
     for step, parts in (report.get("concurrent_parts") or {}).items():
-        batches = ("whose staging was split" if _CONCURRENT_PARTS[step] == "split"
-                   else "of the parallel path")
+        batches, ran = (("whose staging was split", "in chains that ran at once")
+                        if _CONCURRENT_PARTS[step] == "split" else ("of the parallel path", "at once"))
         lines.append(f"({step}: in the {parts['batches']} batches {batches}, the slowest of"
-                     f" its parts, which ran at once: {parts['wall_seconds']:.2f}s wall,"
+                     f" its parts, which ran {ran}: {parts['wall_seconds']:.2f}s wall,"
                      f" {parts['summed_seconds']:.2f}s summed over the parts)")
     lines.append(f"sync wall {report['sync_wall_seconds']:.1f}s over {report['batches']} batches"
                  f" (blocks {report['first_block']}..{report['last_block']}),"

@@ -1053,8 +1053,14 @@ that. A part that starts before the last ops part has committed plans with the o
 statistics from the slot's previous range, which TRUNCATE keeps. The rows staged in chains equal
 the single-session path's (`tests/ci_shared_ops_parts_equality.sql`), also with the chains on
 connections of their own and the parts committing out of order
-(`tests/ci_shared_ops_parts_connections.sql`). For a split staging `stage_level_seconds` holds the
-slot's round trip, then each level's of the slowest chain at that level.
+(`tests/ci_shared_ops_parts_connections.sql`), and with one chain's authored_ops and exact_rc
+parts running and committing while another chain's ops part is still open, or the last ops part
+is still in its ANALYZE, no stage marked complete early. For a split staging `stage_level_seconds`
+holds the slot's round trip, then the slowest ops part's and the slowest reader part's, which may
+be of different chains, so it traces no one path and may add up to more than `stage_seconds`.
+`stage_chain_seconds` traces each chain's: one list per chain, in chain order, of its ops part's
+round trip and its reader parts' round trip. The chain with the largest sum bounded the staging
+after the slot. It is empty for a staging in one round trip.
 
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
