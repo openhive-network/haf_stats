@@ -319,7 +319,7 @@ def _parted(lines: list[str], seconds: list[float], step: str = "prepare_batch_o
 def test_the_parts_of_a_split_staging_count_as_the_slowest(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], step: str) -> None:
     # The first batch's staging took one round trip, so its parts ran one after another; the
-    # second's took one per level, so its parts ran at once.
+    # second's took one per level, so its parts ran in chains at once.
     bound: tuple[float, dict[str, float | None]] = (2.5, {"custom_json_0": 3.0, "network": 0.5})
     lines = (_parted(_batch(1, 1_000_000, 1.0), [0.25, 0.25, 0.5, 0.25], step)
              + [_phases(1, 1_000_000, bound=bound, levels=[1.4])]
@@ -337,7 +337,7 @@ def test_the_parts_of_a_split_staging_count_as_the_slowest(
     table = capsys.readouterr().out
     assert re.search(rf"^{step} +3\.25 +.* +2 +1\.25 +2\.00$", table, re.M)
     assert (f"({step}: in the 1 batches whose staging was split, the slowest of its parts, which ran"
-            " at once: 2.00s wall, 4.25s summed over the parts)") in table
+            " in chains that ran at once: 2.00s wall, 4.25s summed over the parts)") in table
 
 
 def test_the_ops_parts_are_summed_without_the_staging_round_trips(tmp_path: Path) -> None:

@@ -87,6 +87,7 @@ class FakeDb:
         fail_retention_from: int | None = None,
         retention_failures: int = 1,
         stage_chains: list[list[list[str]]] | None = None,
+        step_delays: dict[str, float] | None = None,
     ) -> None:
         self.massive = massive
         self.stage_chains = STAGE_CHAINS if stage_chains is None else stage_chains
@@ -105,6 +106,8 @@ class FakeDb:
         self.step_barriers: dict[str, threading.Barrier] = {}
         # How long each ops part takes.
         self.stage_delay = stage_delay
+        # How long a staging step takes on top of that, by name.
+        self.step_delays = step_delays or {}
         self.fail_session_lock = fail_session_lock
         # What finish_parallel_range returns: each group's seconds from its progress row.
         self.group_seconds = dict.fromkeys(GROUPS, 0.0) if group_seconds is None else group_seconds
@@ -262,6 +265,8 @@ class FakeConn:
                 db.step_barriers[name].wait()
             if name in OPS_PARTS and db.stage_delay:
                 time.sleep(db.stage_delay)
+            if name in db.step_delays:
+                time.sleep(db.step_delays[name])
             if name == db.fail_stage and (db.fail_stage_from is None or first >= db.fail_stage_from):
                 db.fail_stage = None
                 raise FakeDbError(f"injected failure in staging step {name}")
@@ -965,6 +970,26 @@ def test_the_phases_line_times_each_staging_round_trip(capsys: pytest.CaptureFix
     slot, ops, level = second["stage_level_seconds"]
     assert ops >= 0.05 and 0 <= slot < 0.05 and 0 <= level < 0.05
     assert slot + ops <= second["stage_seconds"] < 0.05 * len(OPS_PARTS)
+
+
+def test_the_phases_line_times_each_staging_chain(capsys: pytest.CaptureFixture[str]) -> None:
+    # Ops part 0 and the reader parts of chain 2 are each the slowest of their level, but chain 1,
+    # whose ops part and authored_ops part are both nearly as slow, is the one that took longest:
+    # the slowest-per-level seconds trace no chain, each chain's own seconds name it.
+    db = FakeDb(stage_delay=0.05, step_delays={"ops_0": 0.2, "ops_1": 0.15, "authored_ops_1": 0.15, "exact_rc_2": 0.2})
+    c = coordinator(db, split_staging_seconds=0.02)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    first, second = _batch_lines(capsys.readouterr().out)
+    assert first["stage_chain_seconds"] == []
+    chains = second["stage_chain_seconds"]
+    assert len(chains) == len(STAGE_CHAINS) and all(len(chain) == 2 for chain in chains)
+    assert max(range(len(chains)), key=lambda k: sum(chains[k])) == 1
+    _, ops, level = second["stage_level_seconds"]
+    assert ops == max(chain[0] for chain in chains) == chains[0][0]
+    assert level == max(chain[1] for chain in chains) == chains[2][1]
+    assert sum(chains[1]) <= second["stage_seconds"] < ops + level
 
 
 def test_staging_is_the_critical_part_when_no_group_takes_longer(capsys: pytest.CaptureFixture[str]) -> None:

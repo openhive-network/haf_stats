@@ -24,6 +24,13 @@
 --                 and 2 are not staged, so no stage is complete; then chains 0 and 2 level by
 --                 level, part 2 of each level loading while part 0 is open and seen waiting for
 --                 that part's finish lock: each stage is marked complete by its last part.
+--   INTERLEAVED   blocks 6680-6689 (parts of 2, 3, 2 and 3 blocks) staged as the chains run at
+--                 once: ops parts 1 and 3 commit, ops part 0 loads and stays open, holding the
+--                 ops-finish lock, while chain 1's authored_ops and exact_rc parts run at once and
+--                 commit; ops part 0 commits, and ops part 2, the last, is held in its ANALYZE of
+--                 the ops table (by a SHARE UPDATE EXCLUSIVE lock on it from a connection of its
+--                 own) while chains 0 and 3's parts run and commit. No part waits, and no stage
+--                 marker is visible until the last part of its stage commits.
 --
 -- Each time exactly one marker of each stage must be written, the ops marker with the full set's
 -- op types, every part marked, and the staged rows must be prepare_batch_ops', or
@@ -117,6 +124,33 @@ BEGIN
         END IF;
         IF clock_timestamp() > _deadline THEN
             RAISE EXCEPTION 'FAIL: % neither returned nor waited for the %-finish lock in 30 s', _conn, _stage;
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END;
+$fn$;
+
+-- Waits, up to 30 s, until the statement sent on _conn (backend _pid) waits for a lock on _table;
+-- fails if it returns first.
+CREATE FUNCTION pg_temp.ci173_wait_table(_conn TEXT, _pid INT, _table REGCLASS)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+    _deadline TIMESTAMPTZ := clock_timestamp() + INTERVAL '30 seconds';
+BEGIN
+    LOOP
+        IF dblink_is_busy(_conn) = 0 THEN
+            RAISE EXCEPTION 'FAIL: % returned without waiting for a lock on %', _conn, _table;
+        END IF;
+        IF EXISTS (
+            SELECT FROM pg_locks AS l
+            WHERE l.pid = _pid AND l.locktype = 'relation' AND l.relation = _table AND NOT l.granted
+        ) THEN
+            RETURN;
+        END IF;
+        IF clock_timestamp() > _deadline THEN
+            RAISE EXCEPTION 'FAIL: % neither returned nor waited for a lock on % in 30 s', _conn, _table;
         END IF;
         PERFORM pg_sleep(0.05);
     END LOOP;
@@ -430,6 +464,81 @@ EXCEPTION WHEN OTHERS THEN
     INSERT INTO ci173_result VALUES (SQLERRM);
 END;
 $chained$;
+
+-- INTERLEAVED
+DO $interleaved$
+DECLARE
+    _readers JSONB := '{"1": [1, 3], "0": [0, 3], "3": [0, 3]}';
+    _chain TEXT;
+    _k INT;
+    _stage TEXT;
+    _conns INT [];
+    _marked BIGINT;
+    _slot SMALLINT;
+    _ops REGCLASS;
+BEGIN
+    IF EXISTS (SELECT FROM ci173_result) THEN
+        RETURN;
+    END IF;
+    IF haf_stats_app.shared_batch_ops_parts() <> 4 THEN
+        RAISE EXCEPTION 'FAIL: interleaved: written for 4 parts, not %', haf_stats_app.shared_batch_ops_parts();
+    END IF;
+    PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''slot'', 6680, 6689)') AS r(v TEXT);
+    SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
+    WHERE m.stage = 'slot' AND m.first_block = 6680 AND m.last_block = 6689;
+    _ops := format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS;
+    FOREACH _k IN ARRAY ARRAY[1, 3] LOOP
+        PERFORM r.v FROM dblink('ci173_part_' || _k, format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6689)', 'ops_' || _k)) AS r(v TEXT);
+    END LOOP;
+    PERFORM dblink_exec('ci173_part_0', 'BEGIN');
+    PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''ops_0'', 6680, 6689)') AS r(v TEXT);
+
+    -- Chain 1's parts with ops part 0 open, then chains 0 and 3's with ops part 2 in its ANALYZE:
+    -- the reader parts run on the connections the open ops part leaves free.
+    FOREACH _chain IN ARRAY ARRAY['1', '0', '3'] LOOP
+        IF _chain = '0' THEN
+            PERFORM dblink_exec('ci173_part_0', 'COMMIT');
+            PERFORM dblink_connect('ci173_lock', format('dbname=%s user=postgres application_name=ci173_lock', current_database()));
+            PERFORM dblink_exec('ci173_lock', 'BEGIN');
+            PERFORM dblink_exec('ci173_lock', format('LOCK TABLE %s IN SHARE UPDATE EXCLUSIVE MODE', _ops));
+            PERFORM dblink_send_query('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_2'', 6680, 6689)');
+            PERFORM pg_temp.ci173_wait_table('ci173_part_2', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2), _ops);
+        END IF;
+        _conns := ARRAY(SELECT jsonb_array_elements_text(_readers -> _chain)::INT);
+        FOR _i IN 1..2 LOOP
+            PERFORM dblink_send_query('ci173_part_' || _conns[_i],
+                format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6689)', (ARRAY['authored_ops', 'exact_rc'])[_i] || '_' || _chain));
+        END LOOP;
+        FOR _i IN 1..2 LOOP
+            PERFORM pg_temp.ci173_wait('ci173_part_' || _conns[_i], (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _conns[_i]), FALSE);
+            PERFORM pg_temp.ci173_returned('ci173_part_' || _conns[_i]);
+        END LOOP;
+        _marked := pg_temp.ci173_marked('ops', 6680, 6689) + pg_temp.ci173_marked('authored_ops', 6680, 6689)
+                   + pg_temp.ci173_marked('exact_rc', 6680, 6689) + pg_temp.ci173_marked('custom_json_ops', 6680, 6689);
+        IF _marked <> 0 THEN
+            RAISE EXCEPTION 'FAIL: interleaved: % stage markers of 6680-6689 are visible after chain %''s parts, with ops part % open',
+                _marked, _chain, CASE WHEN _chain = '1' THEN '0' ELSE '2 in its ANALYZE' END;
+        END IF;
+        IF pg_temp.ci173_marked('authored_ops_' || _chain, 6680, 6689) + pg_temp.ci173_marked('exact_rc_' || _chain, 6680, 6689) <> 2 THEN
+            RAISE EXCEPTION 'FAIL: interleaved: chain %''s authored_ops and exact_rc parts of 6680-6689 are not both marked', _chain;
+        END IF;
+    END LOOP;
+
+    PERFORM dblink_exec('ci173_lock', 'COMMIT');
+    PERFORM pg_temp.ci173_wait('ci173_part_2', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2), FALSE);
+    PERFORM pg_temp.ci173_returned('ci173_part_2');
+    IF pg_temp.ci173_marked('authored_ops', 6680, 6689) + pg_temp.ci173_marked('exact_rc', 6680, 6689) <> 0 THEN
+        RAISE EXCEPTION 'FAIL: interleaved: authored_ops or exact_rc of 6680-6689 is marked complete without its part 2';
+    END IF;
+    FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
+        PERFORM r.v FROM dblink('ci173_part_2', format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6689)', _stage || '_2')) AS r(v TEXT);
+    END LOOP;
+    PERFORM pg_temp.ci173_check('interleaved', 6680, 6689, 8);
+    PERFORM pg_temp.ci173_check_level_2('interleaved', 6680, 6689);
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO ci173_result VALUES (SQLERRM);
+END;
+$interleaved$;
 
 -- Cleanup, whatever the result: a part still running is cancelled, and its open transaction rolls
 -- back with its connection.
