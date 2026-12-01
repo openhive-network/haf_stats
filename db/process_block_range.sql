@@ -609,9 +609,10 @@ $$;
 -- the same fill_batch_* functions as the temp tables. scripts/haf_stats_parallel.py runs the
 -- steps of shared_batch_stage_levels() in level order, each in a transaction of its own
 -- (stage_shared_batch): on one worker connection in one round trip, or, once staging a batch
--- takes long enough, each step of a level on a connection of its own. It stages the next batch's
--- likely range while the groups of the current one run, and stages the current batch itself
--- before its groups only when that range was not staged ahead. A group then attaches the stages
+-- takes long enough, the slot level and then the chains of shared_batch_stage_chains() at once,
+-- each step of a chain's level on a connection of its own. It stages the next batch's likely
+-- range while the groups of the current one run, and stages the current batch itself before its
+-- groups only when that range was not staged ahead. A group then attaches the stages
 -- (attach_shared_batch_stage): in its transaction, each stage's haf_stats_batch_* name is a temp
 -- view of the shared table and the stage's range GUCs are set, so every prepare_batch_* call of
 -- its processors is a no-op.
@@ -647,8 +648,13 @@ $$;
 -- after the ops parts took 4.2-6.0 s in the dense blocks, against 2.9-5.5 s for the slowest group
 -- (#172). Part k of each reads only part k's sub-range of the ops table, and the exact_rc part
 -- then loads that sub-range's custom_json ops too, so the last of the exact_rc parts marks both
--- stages complete. Each load is analyzed, as the temp tables are: TRUNCATE resets the planner's
--- row count.
+-- stages complete. Part k of each needs only ops part k, not the whole ops stage: it starts once
+-- ops part k's marker is in (shared_batch_stage_chains()), so the parts of a split staging run
+-- as chains rather than level by level, and a staging takes about its slowest chain, not its
+-- slowest ops part plus its slowest part after it (#177). Each load is analyzed, as the temp
+-- tables are: TRUNCATE resets the planner's row count. A part that starts before the last ops
+-- part has committed plans with the ops table's column statistics of the slot's previous range,
+-- which TRUNCATE leaves in place.
 -- ---------------------------------------------------------------------------
 
 -- Before #148 there was one set of shared tables, emptied by DELETE.
@@ -787,11 +793,11 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_custom_json_ops_1
 -- steps of a level can run at once. scripts/haf_stats_parallel.py runs them one after another
 -- in a single round trip while staging a batch is quick: on a server where a round trip is
 -- slow, a level's own round trip cost more than running its steps at once saved. Once a batch's
--- staging takes seconds (the dense blocks from about 57M on), it runs each step of a level on a
--- connection of its own, a round trip per level. The slot step claims and empties a slot, the
--- ops_<k> steps load the ops stage's parts into it, the authored_ops_<k> steps authored_ops', and
--- the exact_rc_<k> steps exact_rc's, then custom_json_ops', which join the shares to the
--- custom_json ops.
+-- staging takes seconds (the dense blocks from about 57M on), it runs the slot level, then the
+-- steps of the later levels as the chains of shared_batch_stage_chains(). The slot step claims
+-- and empties a slot, the ops_<k> steps load the ops stage's parts into it, the authored_ops_<k>
+-- steps authored_ops', and the exact_rc_<k> steps exact_rc's, then custom_json_ops', which join
+-- the shares to the custom_json ops.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_stage_levels;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_stage_levels()
 RETURNS JSONB
@@ -806,6 +812,28 @@ AS $$
          CROSS JOIN generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k
          WHERE s.stage <> 'ops')
     );
+$$;
+
+-- The steps after the slot level in chains, one per part: chain k is ops part k, then part k of
+-- each stage that reads the ops stage, at once. Each of those reads only ops part k's sub-range
+-- (stage_shared_batch), so a chain needs only the slot level and its own ops part before it, and
+-- the chains of a split staging run at once, each a round trip per level on connections of their
+-- own. Together they hold the steps of every level of shared_batch_stage_levels() after the
+-- first.
+DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_stage_chains;
+CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_stage_chains()
+RETURNS JSONB
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT jsonb_agg(
+        jsonb_build_array(
+            jsonb_build_array('ops_' || k),
+            (SELECT jsonb_agg(s.stage || '_' || k ORDER BY s.n)
+             FROM unnest(haf_stats_app.shared_batch_parted_stages()) WITH ORDINALITY AS s (stage, n)
+             WHERE s.stage <> 'ops')
+        ) ORDER BY k)
+    FROM generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k;
 $$;
 
 -- The slot to stage _first_block.._last_block in: the one already holding a stage of the range;
@@ -918,7 +946,7 @@ $$;
 -- rows commit only with its marker row, and the step runs only while that marker is missing. The
 -- steps after slot may run at once, each in its own session: the parts of a stage fill disjoint
 -- block sub-ranges of the slot's table for it, and the parts of the level after the ops parts
--- read only their own sub-range of the ops table.
+-- read only their own sub-range of the ops table, so each needs only its own ops part.
 DROP FUNCTION IF EXISTS haf_stats_app.stage_shared_batch;
 CREATE OR REPLACE FUNCTION haf_stats_app.stage_shared_batch(
     _step TEXT,
@@ -1012,14 +1040,16 @@ BEGIN
         PERFORM haf_stats_app.fill_batch_ops(_part_from, _part_to, _types, TRUE);
         DROP VIEW pg_temp.haf_stats_batch_ops;
     ELSE
-        -- FOR SHARE, as attach_shared_batch_stage reads it: the slot is not replaced under the part.
+        -- Ops part k's marker, not the ops stage's: part k reads only its rows, committed with that
+        -- marker, so it need not wait for the other ops parts. FOR SHARE, as
+        -- attach_shared_batch_stage reads a marker: the slot is not replaced under the part.
         SELECT m.op_types INTO _types
         FROM haf_stats_app.shared_batch_marker AS m
-        WHERE m.slot = _slot AND m.stage = 'ops'
+        WHERE m.slot = _slot AND m.stage = 'ops_' || _part
           AND m.first_block = _first_block AND m.last_block = _last_block
         FOR SHARE;
         IF NOT FOUND THEN
-            RAISE EXCEPTION 'haf_stats: blocks %..% have no shared ops stage for the % staging step', _first_block, _last_block, _step;
+            RAISE EXCEPTION 'haf_stats: blocks %..% have no shared ops part % for the % staging step', _first_block, _last_block, _part, _step;
         END IF;
         -- Only the part's own ops, as prepare_batch_ops would have staged them for its sub-range:
         -- a transaction lies in one block, so its shares and its signers' rows are the same

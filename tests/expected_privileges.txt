@@ -117,6 +117,7 @@ function haf_stats_app.shared_batch_complete(_first_block integer, _last_block i
 function haf_stats_app.shared_batch_ops_parts() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_parted_stages() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_slot(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.shared_batch_stage_chains() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_stage_levels() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.stage_engagement_days_from_hivemind() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.stage_retired_custom_json() | owner=haf_stats_owner | secdef=false | acl=<default>

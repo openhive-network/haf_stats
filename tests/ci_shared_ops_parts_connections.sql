@@ -1,6 +1,7 @@
 -- The shared batch staging's parts (stage_shared_batch's ops_<k> steps, #171, and the
 -- authored_ops_<k> and exact_rc_<k> steps of the level after them, #172) on connections of their
--- own, as the parallel sync runs them once its staging is split. Each part commits its rows with
+-- own, as the parallel sync runs them once its staging is split, level by level or in chains
+-- (#177). Each part commits its rows with
 -- its marker, and the part of a stage that commits last -- whichever it is -- must mark the stage
 -- complete, once (the last exact_rc part custom_json_ops too): the stage's finish lock each part
 -- takes before its commit is what makes the last one see every other part's marker.
@@ -17,6 +18,12 @@
 --                 custom_json_ops, is marked complete until its last part commits.
 --   SHORT BATCH   blocks 6695-6696, fewer blocks than parts, so parts 0 and 2 load nothing; every
 --                 part sent at once, each in a transaction of its own.
+--   CHAINED       blocks 6681-6690 (parts of 2, 3, 2 and 3 blocks) staged as the chains of
+--                 shared_batch_stage_chains() (#177), each on its part's connection: chains 3 and
+--                 1 whole, ops part k then authored_ops' and exact_rc's part k, while ops parts 0
+--                 and 2 are not staged, so no stage is complete; then chains 0 and 2 level by
+--                 level, part 2 of each level loading while part 0 is open and seen waiting for
+--                 that part's finish lock: each stage is marked complete by its last part.
 --
 -- Each time exactly one marker of each stage must be written, the ops marker with the full set's
 -- op types, every part marked, and the staged rows must be prepare_batch_ops', or
@@ -377,6 +384,53 @@ EXCEPTION WHEN OTHERS THEN
 END;
 $short_batch$;
 
+-- CHAINED
+DO $chained$
+DECLARE
+    _k INT;
+    _stage TEXT;
+    _marked BIGINT;
+    _pid INT := (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2);
+BEGIN
+    IF EXISTS (SELECT FROM ci173_result) THEN
+        RETURN;
+    END IF;
+    IF haf_stats_app.shared_batch_ops_parts() <> 4 THEN
+        RAISE EXCEPTION 'FAIL: chained: written for 4 parts, not %', haf_stats_app.shared_batch_ops_parts();
+    END IF;
+    PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''slot'', 6681, 6690)') AS r(v TEXT);
+    FOREACH _k IN ARRAY ARRAY[3, 1] LOOP
+        FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc'] LOOP
+            PERFORM r.v FROM dblink('ci173_part_' || _k, format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_' || _k)) AS r(v TEXT);
+        END LOOP;
+        _marked := pg_temp.ci173_marked('ops', 6681, 6690) + pg_temp.ci173_marked('authored_ops', 6681, 6690)
+                   + pg_temp.ci173_marked('exact_rc', 6681, 6690) + pg_temp.ci173_marked('custom_json_ops', 6681, 6690);
+        IF _marked <> 0 THEN
+            RAISE EXCEPTION 'FAIL: chained: % stage markers of 6681-6690 are visible after chain %, with ops parts 0 and 2 not staged', _marked, _k;
+        END IF;
+        IF pg_temp.ci173_marked('authored_ops_' || _k, 6681, 6690) + pg_temp.ci173_marked('exact_rc_' || _k, 6681, 6690) <> 2 THEN
+            RAISE EXCEPTION 'FAIL: chained: chain % did not mark its authored_ops and exact_rc parts of 6681-6690 before ops parts 0 and 2', _k;
+        END IF;
+    END LOOP;
+    FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc'] LOOP
+        PERFORM dblink_exec('ci173_part_0', 'BEGIN');
+        PERFORM r.v FROM dblink('ci173_part_0', format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_0')) AS r(v TEXT);
+        PERFORM dblink_send_query('ci173_part_2', format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_2'));
+        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, TRUE, _stage);
+        IF pg_temp.ci173_marked(_stage, 6681, 6690) <> 0 THEN
+            RAISE EXCEPTION 'FAIL: chained: the % stage of 6681-6690 is marked with part 0 open and part 2 waiting', _stage;
+        END IF;
+        PERFORM dblink_exec('ci173_part_0', 'COMMIT');
+        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, FALSE, _stage);
+        PERFORM pg_temp.ci173_returned('ci173_part_2');
+    END LOOP;
+    PERFORM pg_temp.ci173_check('chained', 6681, 6690, 9);
+    PERFORM pg_temp.ci173_check_level_2('chained', 6681, 6690);
+EXCEPTION WHEN OTHERS THEN
+    INSERT INTO ci173_result VALUES (SQLERRM);
+END;
+$chained$;
+
 -- Cleanup, whatever the result: a part still running is cancelled, and its open transaction rolls
 -- back with its connection.
 DO $cleanup$
@@ -399,7 +453,7 @@ DECLARE
 BEGIN
     FOR _slot IN
         SELECT DISTINCT m.slot FROM haf_stats_app.shared_batch_marker AS m
-        WHERE m.stage = 'slot' AND m.first_block IN (6680, 6695)
+        WHERE m.stage = 'slot' AND m.first_block IN (6680, 6681, 6695)
     LOOP
         EXECUTE format('DELETE FROM haf_stats_app.%I WHERE block_num BETWEEN 6680 AND 6696', 'shared_batch_ops_' || _slot);
         FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
@@ -409,7 +463,7 @@ BEGIN
     END LOOP;
 END;
 $staged$;
-DELETE FROM haf_stats_app.shared_batch_marker WHERE first_block IN (6680, 6695);
+DELETE FROM haf_stats_app.shared_batch_marker WHERE first_block IN (6680, 6681, 6695);
 DO $fixture$
 BEGIN
     IF (SELECT set_up FROM ci173_saved) THEN

@@ -1037,6 +1037,25 @@ batch whose staging was split, `scripts/processor_timings_report.py` counts each
 slowest part, its wall time, and reports the parts' sum apart (`concurrent_parts`); likewise `process_custom_json`, timed once per shard of the custom_json group, counts as its slowest shard in a batch of the parallel path, whose shards ran as processor groups at once. The custom_json ops step joins the ops to their exact RC shares by
 merging them in op id order, not by hashing the op ids (1.6 s hashed, 0.44 s merged at 60M).
 
+The levels still ran one after another, so at 68-76M on steem-20 a batch's staging was its ops
+level (median 2.69 s) plus the level after it (2.19 s), against about 3 s for the slowest group,
+and the staging bounded 785 of 800 batches
+([#177](https://gitlab.syncad.com/hive/haf_stats/-/issues/177)). But part k of authored_ops and
+exact_rc reads only ops part k's blocks, so it needs only that part, not the whole ops stage: it
+starts once ops part k's marker row is in. A split staging therefore sends the slot level, then
+the chains of `haf_stats_app.shared_batch_stage_chains()` at once: chain k is a round trip for ops
+part k, then one for the parts k of authored_ops and exact_rc, each on a connection of its own.
+The staging takes about its slowest chain instead of the slowest ops part plus the slowest part
+after it. It holds at most two connections per chain, eight in all, as many as the last level held
+before, so the pool is unchanged. The finish lock, the markers and the ANALYZE stay as they were:
+whichever part of a stage commits last still marks it complete, and no group reads a stage before
+that. A part that starts before the last ops part has committed plans with the ops table's column
+statistics from the slot's previous range, which TRUNCATE keeps. The rows staged in chains equal
+the single-session path's (`tests/ci_shared_ops_parts_equality.sql`), also with the chains on
+connections of their own and the parts committing out of order
+(`tests/ci_shared_ops_parts_connections.sql`). For a split staging `stage_level_seconds` holds the
+slot's round trip, then each level's of the slowest chain at that level.
+
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
 
