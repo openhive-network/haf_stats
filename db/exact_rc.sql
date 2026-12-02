@@ -252,11 +252,45 @@ BEGIN
     PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block);
 
     RETURN QUERY
+    SELECT s.operation_id, s.rc_exact
+    FROM haf_stats_app.exact_rc_for_staged_range(_first_block, _last_block) AS s;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION haf_stats_app.exact_rc_for_range(INT, INT) TO haf_stats_user;
+
+-- exact_rc_for_range's shares, over the range's operations as haf_stats_batch_ops already holds
+-- them. Its joins are equi-joins of every staged op with the range's priced transactions, so each
+-- is hashed (enable_nestloop off): the planner's estimate of haf_stats_batch_ops cannot make one
+-- a nested loop. In the shared staging an exact_rc part reads the slot's ops table before the
+-- table is analyzed for its range (stage_shared_batch, db/process_block_range.sql): its op id
+-- filter falls outside the previous range's statistics, the scan is estimated at a row or so, and
+-- each join became a nested loop rescanning a CTE for every op. From hardfork 20, where priced_tx
+-- stops being empty, that is ops x transactions per part: 46-142 s for a 2,500-block part on
+-- steem-20 at 26.4M (#181). Hash joins are enabled as well because account_custom_json_rows
+-- disables them and reaches this through prepare_batch_exact_rc. Its own function, so the
+-- settings do not reach prepare_batch_ops, whose block joins are index probes by design.
+DROP FUNCTION IF EXISTS haf_stats_app.exact_rc_for_staged_range(INT, INT);
+CREATE OR REPLACE FUNCTION haf_stats_app.exact_rc_for_staged_range(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS TABLE (operation_id BIGINT, rc_exact BIGINT)
+LANGUAGE plpgsql
+STABLE
+SET enable_nestloop = 'off'
+SET enable_hashjoin = 'on'
+AS $$
+BEGIN
+    RETURN QUERY
     WITH priced_tx AS MATERIALIZED (
+        -- The range on hafd.blocks too: without nested loops the join to it is hashed, and the
+        -- range keeps that a primary-key range scan rather than a scan of every block.
         SELECT t.block_num, t.trx_in_block, t.rc_cost, b.created_at::DATE AS day
         FROM hafd.transactions AS t
         JOIN hafd.blocks AS b ON b.num = t.block_num
         WHERE t.block_num BETWEEN _first_block AND _last_block
+          AND b.num BETWEEN _first_block AND _last_block
           AND t.rc_cost IS NOT NULL
     ),
     tx_size AS MATERIALIZED (
@@ -313,8 +347,6 @@ BEGIN
     FROM settled AS st;
 END;
 $$;
-
-GRANT EXECUTE ON FUNCTION haf_stats_app.exact_rc_for_range(INT, INT) TO haf_stats_user;
 
 -- Loads the shares into whatever haf_stats_batch_exact_rc names: prepare_batch_exact_rc's temp
 -- table, or the shared staging of parallel massive sync (stage_shared_batch,

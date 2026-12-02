@@ -144,6 +144,9 @@ class FakeCursor:
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         db = self.conn.db
         if "begin_parallel_range" in sql:
+            for statement in (s.strip() for s in sql.split(";")):
+                if statement.startswith("SET LOCAL idle_in_transaction_session_timeout = "):
+                    self.conn.idle_in_transaction_timeout = statement.rsplit(" ", 1)[1]
             self.conn.db.record(self.conn.name, "begin")
             self.row = (db.massive,)
         elif "processor_groups(), haf_stats_app.shared_batch_stage_levels()" in sql:
@@ -193,6 +196,8 @@ class FakeConn:
         self.autocommit = False
         self.closed = False
         self.notices: list[str] = []
+        # The transaction's idle_in_transaction_session_timeout, once set LOCAL; None for the server's.
+        self.idle_in_transaction_timeout: str | None = None
 
     def get_dsn_parameters(self) -> dict[str, str]:
         return dict(self.params)
@@ -231,6 +236,8 @@ class FakeConn:
                 del params[:3]
                 self.execute_one(statement, name, first, last)
         assert not params, "parameters left over"
+        if self.pending is not None:
+            self.db.record(self.name, "idle in transaction")
         return row
 
     def retain(self, first: int, last: int) -> None:
@@ -341,6 +348,18 @@ def test_a_massive_range_runs_every_group_on_workers_and_finishes_after_all_comm
     assert finish > last_commit, "the batch was finished before every group had committed"
     assert ("driver", "begin") in db.log[:1]
     assert not any(e.startswith("process_blocks") for _, e in db.log)
+
+
+def test_the_driver_transaction_outlasts_an_idle_in_transaction_timeout_and_no_worker_waits_in_one() -> None:
+    db = FakeDb()
+    driver = driver_conn(db)
+    c = coordinator(db, split_staging_seconds=0)
+    for first in (101, 10101, 20101):
+        c.process(driver, first, first + 9999)
+        assert driver.idle_in_transaction_timeout == "0", "the driver's transaction keeps the server's timeout"
+    assert c.wait_for_retentions()
+    assert sum(e == "round trip" for _, e in db.log) > 3
+    assert [n for n, e in db.log if e == "idle in transaction"] == [], "a worker round trip left a transaction open"
 
 
 def _first(db: FakeDb, prefix: str) -> int:
