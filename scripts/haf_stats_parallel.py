@@ -55,6 +55,13 @@ autocommit mode. So a batch staged ahead waits on three round trips in a row -- 
 finish -- and one that was not on four, staging before the groups, which is what it costs where
 a round trip to the server is slow.
 
+So a worker connection is never idle inside a transaction: the server runs a round trip's BEGIN
+blocks back to back, and a failed one is rolled back at once. The driver's connection is: its
+transaction stays open, idle, while the workers stage and apply the batch, however long their
+slowest part takes. A server's idle_in_transaction_session_timeout (60 s in haf_api_node) would end
+it there, and the range would be rolled back and delivered again (#181). So the first round trip
+of a range sets it to 0 for the driver's transaction only (SET LOCAL), beside begin_parallel_range.
+
 Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it does in the
 dense blocks from about 57M on, the next staging is split instead: the first level's steps (the
 slot) at once, then the chains of haf_stats_app.shared_batch_stage_chains() at once, each a round
@@ -134,6 +141,9 @@ _SPLIT_STAGING_SECONDS = 2.0
 # The processor session's half of HAF's application lock, shared with the legacy loop.
 SESSION_LOCK_SQL = (Path(__file__).resolve().parent.parent / "db" / "legacy_loop_lock.sql").read_text(encoding="utf-8")
 
+# The driver's transaction waits idle on the workers; see the module docstring.
+_BEGIN_SQL = ("SET LOCAL idle_in_transaction_session_timeout = 0;"
+              " SELECT haf_stats_app.begin_parallel_range(%s, %s)")
 _STAGE_SQL = "SELECT haf_stats_app.stage_shared_batch(%s, %s, %s)"
 _STAGED_SQL = "SELECT haf_stats_app.shared_batch_complete(%s, %s)"
 _GROUP_SQL = "SELECT haf_stats_app.process_processor_group(%s, %s, %s)"
@@ -481,7 +491,7 @@ class ParallelCoordinator:
 
     @staticmethod
     def _begin(cur: _Cursor, first_block: int, last_block: int) -> bool:
-        cur.execute("SELECT haf_stats_app.begin_parallel_range(%s, %s)", (first_block, last_block))
+        cur.execute(_BEGIN_SQL, (first_block, last_block))
         return bool(cur.fetchone()[0])
 
     def _run_on_worker(
