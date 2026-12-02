@@ -154,7 +154,7 @@ include:
 # Untagged jobs run only on a run_untagged runner, and the fleet has none left.
 # A job's own tags: replaces this list.
 default:
-  tags: [public-runner-docker]
+  tags: [public-runner-docker, $RUNNER_TRUST]
 
 # =============================================================================
 # DETECT
@@ -1076,6 +1076,7 @@ prepare_haf_data:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 # =============================================================================
 # SYNC — install schema + process to head against the pre-replayed datadir,
@@ -1319,6 +1320,7 @@ sync:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 # =============================================================================
 # TEST — extract the haf_haf_stats_sync cache, start HAF (--skip-hived) +
@@ -1346,6 +1348,7 @@ sync:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
 
 # tavern .pat.json suite — exact 2016-04 values over the replayed chain
 # (negatives/synthetic edge cases run on the fast stub stack instead).
@@ -2201,3 +2204,4 @@ cache_cleanup:
   - public-runner-docker
   - data-cache-storage
   - fast
+  - $RUNNER_TRUST
