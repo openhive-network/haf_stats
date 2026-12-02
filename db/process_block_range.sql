@@ -260,7 +260,9 @@ BEGIN
         day DATE NOT NULL,
         body_value JSONB,
         op_bytes INT,
-        custom_json_type_id SMALLINT
+        custom_json_type_id SMALLINT,
+        -- Filled only in the shared staging (fill_shared_batch_ops).
+        signers TEXT []
     ) ON COMMIT DROP;
 
     TRUNCATE haf_stats_batch_ops;
@@ -277,6 +279,64 @@ BEGIN
     PERFORM set_config('haf_stats.batch_ops_range', _range_key, TRUE);
     PERFORM set_config('haf_stats.batch_ops_types', _types::TEXT, TRUE);
 END;
+$$;
+
+-- The names of the accounts that sign an operation of type _op_type_id (named _type_name) with body
+-- _body; an op whose signers cannot be read gives none, or a NULL. A single query of a
+-- non-strict STABLE SQL function, so the planner inlines it into the query that calls it:
+-- fill_batch_authored_ops reads an op's signers so, and fill_shared_batch_ops while it loads
+-- the op.
+--
+-- Every arm's filter reads only the op's type and _safe, so it is a one-time filter of the arm and
+-- only the arm for the op's type runs.
+--
+-- The four types that are most of the non-virtual stream sign with fields of their body, read here
+-- directly: the same accounts hive.get_required_authorities returns for them, without building the
+-- operation for it. Each op's signer fields are read as one array, so they cost one function call
+-- per op: a body that lacks the field gives a null element, or no element, so no row; HAF gives ''
+-- or raises, which also leaves the op no account. A non-array auths field is skipped rather than
+-- raising.
+--
+-- Every other type through HAF, in the {type, value} form it takes, as operations_view builds it.
+-- _safe is a constant of the calling statement, so only one of the two functions is ever called:
+-- the plain one raises for an op whose authorities cannot be computed, the safe one gives it none.
+DROP FUNCTION IF EXISTS haf_stats_app.op_signers;
+CREATE OR REPLACE FUNCTION haf_stats_app.op_signers(
+    _op_type_id INT,
+    _type_name TEXT,
+    _body JSONB,
+    _safe BOOLEAN
+)
+RETURNS SETOF TEXT
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT auth.name
+    FROM jsonb_array_elements_text(CASE _op_type_id
+        WHEN 0 THEN jsonb_build_array(_body -> 'voter')                -- vote_operation
+        WHEN 1 THEN jsonb_build_array(_body -> 'author')               -- comment_operation
+        WHEN 2 THEN jsonb_build_array(_body -> 'from')                 -- transfer_operation
+        WHEN 18 THEN                                                   -- custom_json_operation
+            (CASE WHEN jsonb_typeof(_body -> 'required_auths') = 'array'
+                  THEN _body -> 'required_auths' ELSE '[]'::JSONB END)
+            || (CASE WHEN jsonb_typeof(_body -> 'required_posting_auths') = 'array'
+                     THEN _body -> 'required_posting_auths' ELSE '[]'::JSONB END)
+    END) AS auth (name)
+    WHERE _op_type_id IN (0, 1, 2, 18)
+    UNION ALL
+    SELECT r.account_name
+    FROM hive.get_required_authorities(jsonb_build_object(
+        'type', replace(_type_name, 'hive::protocol::', ''),
+        'value', _body
+    )) AS r
+    WHERE _op_type_id NOT IN (0, 1, 2, 18) AND NOT _safe
+    UNION ALL
+    SELECT r.account_name
+    FROM haf_stats_app.get_required_authorities_safe(jsonb_build_object(
+        'type', replace(_type_name, 'hive::protocol::', ''),
+        'value', _body
+    )) AS r
+    WHERE _op_type_id NOT IN (0, 1, 2, 18) AND _safe;
 $$;
 
 DROP FUNCTION IF EXISTS haf_stats_app.fill_batch_authored_ops;
@@ -296,8 +356,8 @@ DECLARE
 BEGIN
     -- Returns the number of rows loaded.
     --
-    -- Plain hive.get_required_authorities first, for the types whose signers are not read from
-    -- the body, in one subtransaction for the whole statement. Only if it fails is the
+    -- Plain hive.get_required_authorities first (op_signers), for the types whose signers are not
+    -- read from the body, in one subtransaction for the whole statement. Only if it fails is the
     -- statement run again through the per-row get_required_authorities_safe, whose
     -- subtransaction per op is what makes an op whose authorities cannot be computed
     -- contribute no rows. A batch with no such op therefore gets exactly the rows the safe
@@ -334,46 +394,17 @@ BEGIN
                      END) AS op_class
                 FROM haf_stats_batch_ops s
                 JOIN hafd.operation_types ot ON ot.id = s.op_type_id AND NOT ot.is_virtual
-                -- Every arm's filter reads only the op's type and _safe, so it is a one-time
-                -- filter of the arm and only the arm for the op's type runs.
-                --
-                -- The four types that are most of the non-virtual stream sign with fields of
-                -- their body, read here directly: the same accounts hive.get_required_authorities
-                -- returns for them, without building the operation for it. Each op's signer
-                -- fields are read as one array, so they cost one function call per op: a body
-                -- that lacks the field gives a null element, or no element, so no row; HAF gives
-                -- '' or raises, which also leaves the op no account. A non-array auths field is
-                -- skipped rather than raising.
+                -- The shared staging's ops that keep no body carry their signers, read from it as
+                -- they were loaded (fill_shared_batch_ops); every other op's are read from its body
+                -- here. Both arms' filters read only the op, so each is a one-time filter of its
+                -- arm and only one arm runs per op.
                 CROSS JOIN LATERAL (
-                    SELECT auth.name
-                    FROM jsonb_array_elements_text(CASE s.op_type_id
-                        WHEN 0 THEN jsonb_build_array(s.body_value -> 'voter')                -- vote_operation
-                        WHEN 1 THEN jsonb_build_array(s.body_value -> 'author')               -- comment_operation
-                        WHEN 2 THEN jsonb_build_array(s.body_value -> 'from')                 -- transfer_operation
-                        WHEN 18 THEN                                                          -- custom_json_operation
-                            (CASE WHEN jsonb_typeof(s.body_value -> 'required_auths') = 'array'
-                                  THEN s.body_value -> 'required_auths' ELSE '[]'::JSONB END)
-                            || (CASE WHEN jsonb_typeof(s.body_value -> 'required_posting_auths') = 'array'
-                                     THEN s.body_value -> 'required_posting_auths' ELSE '[]'::JSONB END)
-                    END) AS auth (name)
-                    WHERE s.op_type_id IN (0, 1, 2, 18)
+                    SELECT unnest(s.signers)
+                    WHERE s.signers IS NOT NULL
                     UNION ALL
-                    -- Every other type through HAF, in the {type, value} form it takes, as
-                    -- operations_view builds it. _safe is a constant of the statement, so only
-                    -- one of the two functions is ever called.
-                    SELECT r.account_name
-                    FROM hive.get_required_authorities(jsonb_build_object(
-                        'type', replace(ot.name, 'hive::protocol::', ''),
-                        'value', s.body_value
-                    )) r
-                    WHERE s.op_type_id NOT IN (0, 1, 2, 18) AND NOT _safe
-                    UNION ALL
-                    SELECT r.account_name
-                    FROM haf_stats_app.get_required_authorities_safe(jsonb_build_object(
-                        'type', replace(ot.name, 'hive::protocol::', ''),
-                        'value', s.body_value
-                    )) r
-                    WHERE s.op_type_id NOT IN (0, 1, 2, 18) AND _safe
+                    SELECT n.name
+                    FROM haf_stats_app.op_signers(s.op_type_id, ot.name, s.body_value, _safe) AS n (name)
+                    WHERE s.signers IS NULL
                 ) ra (account_name)
                 WHERE ra.account_name IS NOT NULL
             ),
@@ -655,6 +686,29 @@ $$;
 -- tables are: TRUNCATE resets the planner's row count. A part that starts before the last ops
 -- part has committed plans with the ops table's column statistics of the slot's previous range,
 -- which TRUNCATE leaves in place.
+--
+-- The ops table is loaded without its (op_type_id, op_id) index, as the temp table is
+-- (prepare_batch_ops): the slot step drops it, and the ops stage's last part builds it once every
+-- part's rows are in, before its ANALYZE (#180). CREATE INDEX takes a SHARE lock, which waits for
+-- no reader part: they only read the table. The parts after the ops parts read their sub-range
+-- without it: each scans the table with its op id range as a filter, so it reads the pages of
+-- every ops part loaded so far, not only its own. fill_batch_authored_ops and fill_batch_exact_rc
+-- scan every non-virtual op of the sub-range either way; only the custom_json ops' part could
+-- probe the index for its one type, and it sorts what it scans for its merge join with the shares
+-- instead. The processor groups read the table only once the ops stage is complete, so always
+-- with the index.
+--
+-- The slot keeps an op's body only where something reads it from the staged ops: the types of
+-- shared_batch_body_types(), each read by a processor, and the custom_json ops whose id is
+-- 'community', the only ones process_community_registry parses; the others' body_value is NULL
+-- (fill_shared_batch_ops). What the readers derive from the other bodies is computed as each op is
+-- loaded: op_bytes, as on the temp table, and signers, the signing accounts (op_signers) of each
+-- non-virtual op whose body is not kept, which fill_batch_authored_ops reads instead of its body
+-- (#180).
+--
+-- The ops parts load with a plain INSERT, not COPY FREEZE: FREEZE needs the table created or
+-- truncated in the loading transaction, and the parts load the one table at once, each in a
+-- transaction of its own, while only the slot step truncates it.
 -- ---------------------------------------------------------------------------
 
 -- Before #148 there was one set of shared tables, emptied by DELETE.
@@ -717,8 +771,25 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_marker (
     PRIMARY KEY (slot, stage)
 );
 
--- Each with the columns of the temp table it stands in for, in the same order, and its key or
--- index.
+-- Before #180 the ops tables had no signers column. They hold only what a crash may empty anyway,
+-- so they are recreated rather than altered, and every stage marker goes with them: a batch
+-- delivered again stages again.
+DO $$
+BEGIN
+    IF TO_REGCLASS('haf_stats_app.shared_batch_ops_0') IS NOT NULL AND NOT EXISTS (
+        SELECT FROM pg_attribute AS a
+        WHERE a.attrelid = TO_REGCLASS('haf_stats_app.shared_batch_ops_0')
+          AND a.attname = 'signers'
+          AND NOT a.attisdropped
+    ) THEN
+        DROP TABLE IF EXISTS haf_stats_app.shared_batch_ops_0, haf_stats_app.shared_batch_ops_1;
+        DELETE FROM haf_stats_app.shared_batch_marker;
+    END IF;
+END;
+$$;
+
+-- Each with the columns of the temp table it stands in for, in the same order, and its key; the
+-- ops tables' index is built with each load (stage_shared_batch).
 CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_ops_0 (
     op_id BIGINT NOT NULL,
     block_num INT NOT NULL,
@@ -728,9 +799,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_ops_0 (
     day DATE NOT NULL,
     body_value JSONB,
     op_bytes INT,
-    custom_json_type_id SMALLINT
+    custom_json_type_id SMALLINT,
+    signers TEXT []
 ) WITH (autovacuum_enabled = FALSE);
-CREATE INDEX IF NOT EXISTS shared_batch_ops_0_type_idx ON haf_stats_app.shared_batch_ops_0 (op_type_id, op_id);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_ops_1 (
     op_id BIGINT NOT NULL,
@@ -741,9 +812,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_ops_1 (
     day DATE NOT NULL,
     body_value JSONB,
     op_bytes INT,
-    custom_json_type_id SMALLINT
+    custom_json_type_id SMALLINT,
+    signers TEXT []
 ) WITH (autovacuum_enabled = FALSE);
-CREATE INDEX IF NOT EXISTS shared_batch_ops_1_type_idx ON haf_stats_app.shared_batch_ops_1 (op_type_id, op_id);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_authored_ops_0 (
     op_id BIGINT NOT NULL,
@@ -788,6 +859,119 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_custom_json_ops_1
     op_bytes INT,
     rc_exact BIGINT
 ) WITH (autovacuum_enabled = FALSE);
+
+-- The op types whose body the shared ops table keeps for every op (fill_shared_batch_ops): those a
+-- processor reads body_value of from the staged ops. vote, comment, delete_comment and
+-- ineffective_delete_comment for process_content_stats (comment for process_content_cohorts too),
+-- the reward, transfer, savings, vesting, market and proposal types process_financial reads,
+-- account_created for process_account_cohorts and process_community_registry, and
+-- producer_missed for process_witness_blocks. A processor that comes to read another type's body
+-- from the staged ops needs it added here; the custom_json ops' bodies are kept by their id, as
+-- fill_shared_batch_ops says.
+DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_body_types;
+CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_body_types()
+RETURNS INT []
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT ARRAY[0, 1, 17, 73] || ARRAY_AGG(ot.id ORDER BY ot.id)
+    FROM hafd.operation_types AS ot
+    WHERE ot.name IN (
+        'hive::protocol::author_reward_operation',
+        'hive::protocol::comment_benefactor_reward_operation',
+        'hive::protocol::curation_reward_operation',
+        'hive::protocol::claim_reward_balance_operation',
+        'hive::protocol::interest_operation',
+        'hive::protocol::transfer_operation',
+        'hive::protocol::transfer_to_savings_operation',
+        'hive::protocol::transfer_from_savings_operation',
+        'hive::protocol::fill_transfer_from_savings_operation',
+        'hive::protocol::transfer_to_vesting_operation',
+        'hive::protocol::fill_vesting_withdraw_operation',
+        'hive::protocol::producer_reward_operation',
+        'hive::protocol::liquidity_reward_operation',
+        'hive::protocol::proposal_pay_operation',
+        'hive::protocol::fill_order_operation',
+        'hive::protocol::account_created_operation',
+        'hive::protocol::producer_missed_operation'
+    );
+$$;
+
+-- Loads _first_block.._last_block's ops of _types into whatever haf_stats_batch_ops names -- an
+-- ops part's view of its slot's ops table (stage_shared_batch) -- as fill_batch_ops loads the full
+-- set, but with each op's body only where a reader parses it: for the types of
+-- shared_batch_body_types(), and for the custom_json ops whose id is 'community', the only ones
+-- whose body a processor reads (process_community_registry). Each other non-virtual op gets its
+-- signers (op_signers) instead, which is all fill_batch_authored_ops reads its body for; an op that
+-- keeps its body keeps no signers, which fill_batch_authored_ops reads from the body as on the temp
+-- table. op_bytes is computed from the body either way. Returns the number of rows loaded.
+--
+-- Plain hive.get_required_authorities first, in one subtransaction for the whole statement, and
+-- only if it fails the per-op get_required_authorities_safe, as fill_batch_authored_ops does: an
+-- op whose authorities cannot be computed gets no signer, and the first run's rows roll back with
+-- its subtransaction.
+DROP FUNCTION IF EXISTS haf_stats_app.fill_shared_batch_ops;
+CREATE OR REPLACE FUNCTION haf_stats_app.fill_shared_batch_ops(
+    _first_block INT,
+    _last_block INT,
+    _types INT []
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _body_types INT [] := haf_stats_app.shared_batch_body_types();
+    _safe BOOLEAN := FALSE;
+    _rows BIGINT;
+BEGIN
+    <<attempt>>
+    LOOP
+        BEGIN
+            -- Driven from the range's blocks, as fill_batch_ops' full set is.
+            INSERT INTO haf_stats_batch_ops
+                (op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value, op_bytes, custom_json_type_id, signers)
+            SELECT
+                o.id,
+                b.num,
+                o.trx_in_block,
+                o.op_type_id,
+                b.created_at,
+                b.created_at::DATE,
+                CASE WHEN k.kept THEN o.body_value END,
+                CASE WHEN ot.is_virtual IS NOT TRUE THEN octet_length(o.body_value::TEXT) END,
+                o.custom_json_type_id,
+                CASE WHEN NOT k.kept AND NOT ot.is_virtual THEN ARRAY(
+                    SELECT n.name FROM haf_stats_app.op_signers(o.op_type_id, ot.name, o.body_value, _safe) AS n (name)
+                ) END
+            FROM hafd.blocks AS b
+            CROSS JOIN LATERAL (
+                SELECT op.id, op.trx_in_block, op.op_type_id, op.body_value, op.custom_json_type_id
+                FROM hafd.operations AS op
+                WHERE op.id >= hafd.operation_id(b.num, 0)
+                  AND op.id < hafd.operation_id(b.num + 1, 0)
+                  AND op.op_type_id = ANY(_types)
+                OFFSET 0
+            ) AS o
+            LEFT JOIN hafd.operation_types AS ot ON ot.id = o.op_type_id
+            CROSS JOIN LATERAL (
+                SELECT o.op_type_id = ANY(_body_types)
+                       OR (o.op_type_id = 18 AND o.body_value ->> 'id' = 'community') AS kept
+            ) AS k
+            WHERE b.num BETWEEN _first_block AND _last_block;
+            GET DIAGNOSTICS _rows = ROW_COUNT;
+
+            EXIT attempt;
+        EXCEPTION WHEN OTHERS THEN
+            IF _safe THEN
+                RAISE;
+            END IF;
+            _safe := TRUE;
+        END;
+    END LOOP;
+    RETURN _rows;
+END;
+$$;
 
 -- The staging steps in levels: every step reads only the stages of the levels before it, so the
 -- steps of a level can run at once. scripts/haf_stats_parallel.py runs them one after another
@@ -1018,6 +1202,8 @@ BEGIN
         EXECUTE format('TRUNCATE haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I',
                        'shared_batch_ops_' || _slot, 'shared_batch_authored_ops_' || _slot,
                        'shared_batch_exact_rc_' || _slot, 'shared_batch_custom_json_ops_' || _slot);
+        -- The ops parts load without it; the ops stage's last part builds it.
+        EXECUTE format('DROP INDEX IF EXISTS haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx');
         INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
         VALUES (_slot, 'slot', _first_block, _last_block);
         RETURN;
@@ -1037,7 +1223,7 @@ BEGIN
         END IF;
         _types := haf_stats_app.batch_op_types(NULL);
         EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
-        PERFORM haf_stats_app.fill_batch_ops(_part_from, _part_to, _types, TRUE);
+        PERFORM haf_stats_app.fill_shared_batch_ops(_part_from, _part_to, _types);
         DROP VIEW pg_temp.haf_stats_batch_ops;
     ELSE
         -- Ops part k's marker, not the ops stage's: part k reads only its rows, committed with that
@@ -1053,8 +1239,8 @@ BEGIN
         END IF;
         -- Only the part's own ops, as prepare_batch_ops would have staged them for its sub-range:
         -- a transaction lies in one block, so its shares and its signers' rows are the same
-        -- whichever block range it is staged in. On their op ids, which lead the ops table's index
-        -- after the op type, so the custom_json ops are still read in op id order.
+        -- whichever block range it is staged in. On their op ids, a filter of the scan of the ops
+        -- table, which has no index until every ops part is in.
         EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I WHERE op_id >= %s AND op_id < %s',
                        'shared_batch_ops_' || _slot, hafd.operation_id(_part_from, 0), hafd.operation_id(_part_to + 1, 0));
         PERFORM set_config('haf_stats.batch_ops_range', _part_from::TEXT || ':' || _part_to::TEXT, TRUE);
@@ -1088,7 +1274,11 @@ BEGIN
        ) = _parts THEN
         CASE _stage
         WHEN 'ops' THEN
-            -- Not body_value, as on the temp table.
+            -- Built once every part's rows are in, as on the temp table; every other part has
+            -- committed, so its SHARE lock waits for none of them.
+            EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON haf_stats_app.%I (op_type_id, op_id)',
+                           'shared_batch_ops_' || _slot || '_type_idx', 'shared_batch_ops_' || _slot);
+            -- Not body_value, as on the temp table, nor signers, which no plan filters on.
             EXECUTE format('ANALYZE haf_stats_app.%I (op_id, block_num, trx_in_block, op_type_id, op_time, day, op_bytes)', 'shared_batch_ops_' || _slot);
             INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, op_types)
             VALUES (_slot, 'ops', _first_block, _last_block, _types);

@@ -27,15 +27,18 @@
 --   INTERLEAVED   blocks 6680-6689 (parts of 2, 3, 2 and 3 blocks) staged as the chains run at
 --                 once: ops parts 1 and 3 commit, ops part 0 loads and stays open, holding the
 --                 ops-finish lock, while chain 1's authored_ops and exact_rc parts run at once and
---                 commit; ops part 0 commits, and ops part 2, the last, is held in its ANALYZE of
---                 the ops table (by a SHARE UPDATE EXCLUSIVE lock on it from a connection of its
---                 own) while chains 0 and 3's parts run and commit. No part waits, and no stage
---                 marker is visible until the last part of its stage commits.
+--                 commit; ops part 0 commits, and ops part 2, the last, is held in its build of
+--                 the ops table's index (by a SHARE UPDATE EXCLUSIVE lock on it from a connection
+--                 of its own) while chains 0 and 3's parts run and commit, on the table with no
+--                 index. No part waits, and no stage marker is visible until the last part of its
+--                 stage commits.
 --
 -- Each time exactly one marker of each stage must be written, the ops marker with the full set's
 -- op types, every part marked, and the staged rows must be prepare_batch_ops', or
 -- prepare_batch_authored_ops', prepare_batch_exact_rc's and prepare_batch_custom_json_ops', for the
--- range, as multisets.
+-- range, as multisets; the shared ops rows with no body for the custom_json ops (none of them a
+-- community op), and with signers for the non-virtual ops whose body is not kept only. The ops table is indexed once its
+-- stage is marked complete.
 --
 -- The other connections must see the fixture, so the setup is committed and undone at the end;
 -- the setup, the scenarios and the connections record a failure rather than stop the file, and
@@ -206,25 +209,41 @@ BEGIN
         RAISE EXCEPTION 'FAIL: %: % of the % parts of %-% are marked', _scenario, _n, _parts, _first, _last;
     END IF;
 
+    IF TO_REGCLASS(format('haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx')) IS NULL THEN
+        RAISE EXCEPTION 'FAIL: %: the ops table of %-% has no index once its stage is complete', _scenario, _first, _last;
+    END IF;
+
     PERFORM haf_stats_app.prepare_batch_ops(_first, _last);
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot) INTO _staged;
+    -- prepare_batch_ops' rows, with the bodies the shared stage keeps.
+    CREATE TEMP TABLE ci173_expected_ops ON COMMIT DROP AS
+    SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day,
+           CASE WHEN op_type_id <> 18 THEN body_value END::TEXT AS body_value, op_bytes, custom_json_type_id
+    FROM haf_stats_batch_ops;
     EXECUTE format($q$
         SELECT count(*) FROM (
             (SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
              FROM haf_stats_app.%1$I
              EXCEPT ALL
-             SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
-             FROM haf_stats_batch_ops)
+             SELECT * FROM ci173_expected_ops)
             UNION ALL
-            (SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
-             FROM haf_stats_batch_ops
+            (SELECT * FROM ci173_expected_ops
              EXCEPT ALL
              SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
              FROM haf_stats_app.%1$I)
         ) AS d
     $q$, 'shared_batch_ops_' || _slot) INTO _n;
+    DROP TABLE ci173_expected_ops;
     IF _n <> 0 THEN
-        RAISE EXCEPTION 'FAIL: %: the shared ops stage of %-% differs from prepare_batch_ops in % rows', _scenario, _first, _last, _n;
+        RAISE EXCEPTION 'FAIL: %: the shared ops stage of %-% differs from prepare_batch_ops, bodies pruned, in % rows', _scenario, _first, _last, _n;
+    END IF;
+    EXECUTE format($q$
+        SELECT count(*) FROM haf_stats_app.%I AS s
+        JOIN hafd.operation_types AS ot ON ot.id = s.op_type_id
+        WHERE (s.signers IS NULL) <> (ot.is_virtual OR s.body_value IS NOT NULL)
+    $q$, 'shared_batch_ops_' || _slot) INTO _n;
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: %: % shared ops of %-% have signers though virtual or keeping their body, or none though neither', _scenario, _n, _first, _last;
     END IF;
     IF _staged <> _rows THEN
         RAISE EXCEPTION 'FAIL: %: the shared ops stage of %-% holds % rows, not %', _scenario, _first, _last, _staged, _rows;
@@ -493,7 +512,7 @@ BEGIN
     PERFORM dblink_exec('ci173_part_0', 'BEGIN');
     PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''ops_0'', 6680, 6689)') AS r(v TEXT);
 
-    -- Chain 1's parts with ops part 0 open, then chains 0 and 3's with ops part 2 in its ANALYZE:
+    -- Chain 1's parts with ops part 0 open, then chains 0 and 3's with ops part 2 in its index build:
     -- the reader parts run on the connections the open ops part leaves free.
     FOREACH _chain IN ARRAY ARRAY['1', '0', '3'] LOOP
         IF _chain = '0' THEN
@@ -503,6 +522,9 @@ BEGIN
             PERFORM dblink_exec('ci173_lock', format('LOCK TABLE %s IN SHARE UPDATE EXCLUSIVE MODE', _ops));
             PERFORM dblink_send_query('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_2'', 6680, 6689)');
             PERFORM pg_temp.ci173_wait_table('ci173_part_2', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2), _ops);
+        END IF;
+        IF EXISTS (SELECT FROM pg_index AS i WHERE i.indrelid = _ops) THEN
+            RAISE EXCEPTION 'FAIL: interleaved: the ops table of 6680-6689 has an index before its last ops part committed';
         END IF;
         _conns := ARRAY(SELECT jsonb_array_elements_text(_readers -> _chain)::INT);
         FOR _i IN 1..2 LOOP
@@ -517,7 +539,7 @@ BEGIN
                    + pg_temp.ci173_marked('exact_rc', 6680, 6689) + pg_temp.ci173_marked('custom_json_ops', 6680, 6689);
         IF _marked <> 0 THEN
             RAISE EXCEPTION 'FAIL: interleaved: % stage markers of 6680-6689 are visible after chain %''s parts, with ops part % open',
-                _marked, _chain, CASE WHEN _chain = '1' THEN '0' ELSE '2 in its ANALYZE' END;
+                _marked, _chain, CASE WHEN _chain = '1' THEN '0' ELSE '2 in its index build' END;
         END IF;
         IF pg_temp.ci173_marked('authored_ops_' || _chain, 6680, 6689) + pg_temp.ci173_marked('exact_rc_' || _chain, 6680, 6689) <> 2 THEN
             RAISE EXCEPTION 'FAIL: interleaved: chain %''s authored_ops and exact_rc parts of 6680-6689 are not both marked', _chain;

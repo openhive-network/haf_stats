@@ -1,9 +1,12 @@
 -- The shared batch staging's ops stage, loaded in parts (stage_shared_batch's slot and ops_<k>
 -- steps, #171), against the session-local staging the single-session path reads
 -- (prepare_batch_ops): over blocks 6630-6636, which the parts split unevenly (1, 2, 2 and 2
--- blocks), every staged row must be the same, as a multiset. The ops stage is complete only once
--- every part is in, whatever order the parts run in; and a part run again stages nothing twice. A
--- step named like a part but not one of them is refused. (tests/ci_shared_ops_parts_connections.sql
+-- blocks), every staged row must be the same, as a multiset, but for the bodies the shared stage
+-- does not keep: the custom_json ops', but for the community one's. Each non-virtual op whose body
+-- is not kept, and no other, has its signers. The ops stage is complete only once every part is in, whatever
+-- order the parts run in, and its table has no index until then and is indexed and analyzed then;
+-- and a part run again stages nothing twice. A step named like a part but not one of them is
+-- refused. (tests/ci_shared_ops_parts_connections.sql
 -- runs the parts on connections of their own.)
 --
 -- The authored_ops, exact_rc and custom_json_ops stages, loaded in parts along the same block
@@ -69,6 +72,7 @@ INSERT INTO hafd.operations (id, op_type_id, body_value, trx_in_block) VALUES
 (hafd.operation_id(6634, 1), 1, '{"voter": "sop-carol", "author": "sop-alice", "permlink": "q", "weight": 5000}', 0),
 (hafd.operation_id(6634, 2), 86, '{"producer": "sop-dave"}', -1),
 (hafd.operation_id(6634, 3), 18, '{"id": "follow", "json": "[2]", "required_auths": ["sop-carol", "sop-dave"], "required_posting_auths": []}', 0),
+(hafd.operation_id(6634, 4), 18, '{"id": "community", "json": "[\"subscribe\", {\"community\": \"hive-197001\"}]", "required_auths": [], "required_posting_auths": ["sop-alice"]}', 0),
 (hafd.operation_id(6635, 1), 2, '{"from": "sop-alice", "to": "sop-dave", "amount": "2.000 HIVE", "memo": "m"}', 0),
 (hafd.operation_id(6635, 2), 1, '{"voter": "sop-alice", "author": "sop-bob", "permlink": "t", "weight": 700}', 0),
 (hafd.operation_id(6636, 0), 18, '{"id": "follow", "json": "[1]", "required_auths": [], "required_posting_auths": ["sop-dave"]}', 0),
@@ -146,6 +150,10 @@ BEGIN
         IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops') THEN
             RAISE EXCEPTION 'FAIL: the ops stage was marked complete before part % was staged', _part;
         END IF;
+        IF EXISTS (SELECT FROM pg_index AS i
+                   WHERE i.indrelid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS) THEN
+            RAISE EXCEPTION 'FAIL: the ops table has an index before part % was staged', _part;
+        END IF;
         PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, 6630, 6636);
     END LOOP;
     IF NOT EXISTS (
@@ -157,6 +165,15 @@ BEGIN
     END IF;
 
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot) INTO _rows;
+    IF NOT EXISTS (
+        SELECT FROM pg_index AS i
+        WHERE i.indrelid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS
+          AND i.indexrelid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx')::REGCLASS
+          AND pg_get_indexdef(i.indexrelid) LIKE '%(op_type_id, op_id)'
+    ) OR (SELECT c.reltuples FROM pg_class AS c
+          WHERE c.oid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS) <> _rows THEN
+        RAISE EXCEPTION 'FAIL: the ops table is not indexed on (op_type_id, op_id) and analyzed once its stage is complete';
+    END IF;
     PERFORM haf_stats_app.stage_shared_batch('ops_1', 6630, 6636);
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot) INTO _n;
     IF _n <> _rows THEN
@@ -165,26 +182,41 @@ BEGIN
 
     EXECUTE format('CREATE TEMP TABLE ci_shared_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
     PERFORM haf_stats_app.prepare_batch_ops(6630, 6636);
+    -- prepare_batch_ops' rows, with no body for the custom_json ops but the community one: every
+    -- other fixture type is one a processor reads the body of.
+    CREATE TEMP TABLE ci_expected_ops AS
+    SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day,
+           CASE WHEN op_type_id <> 18 OR body_value ->> 'id' = 'community' THEN body_value END::TEXT AS body_value,
+           op_bytes, custom_json_type_id
+    FROM haf_stats_batch_ops;
 
     SELECT count(*) INTO _n FROM (
         (SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
          FROM ci_shared_ops
          EXCEPT ALL
-         SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
-         FROM haf_stats_batch_ops)
+         SELECT * FROM ci_expected_ops)
         UNION ALL
-        (SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
-         FROM haf_stats_batch_ops
+        (SELECT * FROM ci_expected_ops
          EXCEPT ALL
          SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value::TEXT, op_bytes, custom_json_type_id
          FROM ci_shared_ops)
     ) AS d;
     IF _n <> 0 THEN
-        RAISE EXCEPTION 'FAIL: the parted shared ops stage differs from prepare_batch_ops in % rows', _n;
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage differs from prepare_batch_ops, bodies pruned, in % rows', _n;
+    END IF;
+    IF (SELECT count(*) FROM ci_shared_ops WHERE body_value IS NULL) <> 5 THEN
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage pruned % bodies, not the 5 non-community custom_json ops''',
+            (SELECT count(*) FROM ci_shared_ops WHERE body_value IS NULL);
+    END IF;
+    SELECT count(*) INTO _n FROM ci_shared_ops AS s
+    JOIN hafd.operation_types AS ot ON ot.id = s.op_type_id
+    WHERE (s.signers IS NULL) <> (ot.is_virtual OR s.body_value IS NOT NULL);
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: % shared ops have signers though virtual or keeping their body, or none though neither', _n;
     END IF;
     -- Every fixture op but the unstaged virtual one.
-    IF _rows <> 16 THEN
-        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 16', _rows;
+    IF _rows <> 17 THEN
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 17', _rows;
     END IF;
     RAISE NOTICE 'the ops stage staged in % parts holds the same % rows as prepare_batch_ops', _parts, _rows;
 END;
