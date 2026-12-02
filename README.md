@@ -1062,6 +1062,20 @@ be of different chains, so it traces no one path and may add up to more than `st
 round trip and its reader parts' round trip. The chain with the largest sum bounded the staging
 after the slot. It is empty for a staging in one round trip.
 
+The slot's ops table is also lighter to load
+([#180](https://gitlab.syncad.com/hive/haf_stats/-/issues/180)). It has no index while the ops
+parts load it: the slot step drops its `(op_type_id, op_id)` index, and the ops stage's last part
+builds it, before its ANALYZE, once every part is in, as the session-local staging builds its own
+after its load. The reader parts that start before then scan the table with their op id range
+as a filter. And it keeps an op's body only where something parses it from the staged ops: the
+types of `haf_stats_app.shared_batch_body_types()`, and the custom_json ops whose id is
+`community`. For every other non-virtual op the load stores its signers instead
+(`haf_stats_app.op_signers`), which is all the authored_ops parts read its body for, and still
+computes `op_bytes` from the body. The staged and processed rows stay the single-session path's
+(`tests/ci_shared_ops_parts_equality.sql`, `tests/ci_shared_ops_parts_connections.sql`). The parts
+load with plain INSERTs, not COPY FREEZE, which needs the table truncated in the loading
+transaction: four parts load the one table at once, and only the slot step truncates it.
+
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
 
