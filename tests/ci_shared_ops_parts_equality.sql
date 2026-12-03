@@ -398,10 +398,10 @@ BEGIN
 END;
 $readers$;
 
--- HAF's shared operation stage (haf#561, #182). The sections above stage on a HAF without it, as
--- CI's is: no hive.app_attach_staged_operations, so the ops stage is the slot's own copy. Here,
--- first, that every one of their markers says so ('own'), and that nothing attaches or joins a
--- stage there. Then blocks 6500-6636 (both fixtures above) are staged and every processor group
+-- HAF's shared operation stage (haf#561, #182, #183). The sections above stage on a HAF without
+-- it, as CI's is: no hive.app_attach_staged_operations, so the ops parts copy from hafd.operations.
+-- Here, first, that every one of their markers says so ('own'), and that nothing attaches or joins
+-- a stage there. Then blocks 6500-6636 (both fixtures above) are staged and every processor group
 -- applies them: the slot step, the ops parts and the reader parts in turn, and each group through
 -- process_processor_group, as the parallel sync runs them; every group but financial, whose
 -- processor this lane does not load (it reads only the ops stage, whose rows are compared here):
@@ -411,17 +411,21 @@ $readers$;
 --                hive.operation_stage_op_types and hafd.contexts.operation_stage_consumer) whose
 --                view reads a copy of hafd.operations taken beforehand, in HAF's stage's columns
 --                and with a type the ops stage leaves out (97), and with every privilege on
---                hafd.operations revoked, so any read of it fails. No ops row is copied into the
---                slot. Until haf_stats is a consumer nothing attaches the stage, and
+--                hafd.operations revoked, so any read of it fails: the ops parts fill the slot from
+--                the stub alone. Until haf_stats is a consumer nothing attaches the stage, and
 --                join_haf_operation_stage makes it one;
---   STAGE GONE   the stub covering the batch when the slot step runs, and no longer for the reader
---                parts and the groups: each stages its ops from hafd.operations;
+--   STAGE GONE   the stub covering the batch when the slot step runs, and no longer for the ops
+--                parts: each copies its sub-range from hafd.operations;
+--   PART GONE    the stub covering the batch when the slot step runs, and then only up to block
+--                6600: the parts whose sub-range ends by then copy it from the stub, the others
+--                their whole sub-range from hafd.operations;
 --   PART COVER   the stub covering only part of the batch when the slot step runs: the batch is
---                the slot's own copy.
+--                copied from hafd.operations.
 --
--- Each time what the groups read from the shared staging (the ops stage's rows but their bodies
--- and signers, which the slot's own copy prunes, and the other stages' whole) and every haf_stats
--- table the groups write must be OWN's. Each run is undone back to a savepoint.
+-- Each time the stub is attached for exactly the batch by the slot step, then, for a batch it
+-- covered then, for exactly each ops part's sub-range, and by nothing else: no reader part and no
+-- group reads HAF's stage. What the groups read from the shared staging (every stage's rows) and
+-- every haf_stats table the groups write must be OWN's. Each run is undone back to a savepoint.
 RESET ROLE;
 
 DO $absent$
@@ -471,14 +475,18 @@ BEGIN
 END;
 $fn$;
 
+-- Each attach of the stub, in order: its range, and whether it covered it.
+CREATE TABLE hafd.ci_stage_attaches (n INT, first_block INT, last_block INT, covered BOOLEAN);
+GRANT SELECT, INSERT, DELETE ON hafd.ci_stage_attaches TO haf_stats_owner;
+
 -- Stages _first.._last as the parallel sync does, the slot step, the ops parts and the reader
 -- parts, each step on its own; with ci.haf_stage_last set to _gone_last once the slot step ran,
 -- when given. Then every group applies the range (process_processor_group), but financial when its
 -- processor is not loaded. Returns the batch's ops source; the stages the groups attach
--- (attach_shared_batch_stage), then a line per stage with its rows' digest, the ops stage's but
--- their bodies and signers; and the rows in the batch's slot's ops table.
+-- (attach_shared_batch_stage), then a line per stage with its rows' digest; the rows in the
+-- batch's slot's ops table; and the stub's attaches meanwhile, as 'first-last:covered,...'.
 CREATE FUNCTION pg_temp.ci_sync(_first INT, _last INT, _gone_last INT DEFAULT NULL)
-RETURNS TABLE (ops_source TEXT, staged TEXT, copied BIGINT)
+RETURNS TABLE (ops_source TEXT, staged TEXT, copied BIGINT, attaches TEXT)
 LANGUAGE plpgsql
 AS $fn$
 DECLARE
@@ -492,6 +500,7 @@ BEGIN
         pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops;
     DELETE FROM haf_stats_app.shared_batch_marker;
     DELETE FROM haf_stats_app.processor_group_progress;
+    DELETE FROM hafd.ci_stage_attaches;
     -- The fixtures' counts are past the range; process_content_stats refuses to count it again.
     UPDATE haf_stats_app.app_status SET last_processed_block = _first - 1;
 
@@ -513,12 +522,8 @@ BEGIN
     _shared := haf_stats_app.attach_shared_batch_stage(_first, _last, ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops']);
     staged := array_to_string(_shared, ',') || E'\n';
     FOREACH _stage IN ARRAY _shared LOOP
-        EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(%s::TEXT) AS h FROM pg_temp.%I AS t) AS r',
-                       _stage,
-                       CASE WHEN _stage = 'ops'
-                            THEN 'ROW(t.op_id, t.block_num, t.trx_in_block, t.op_type_id, t.op_time, t.day, t.op_bytes, t.custom_json_type_id)'
-                            ELSE 't' END,
-                       'haf_stats_batch_' || _stage) INTO _line;
+        EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(t::TEXT) AS h FROM pg_temp.%I AS t) AS r',
+                       _stage, 'haf_stats_batch_' || _stage) INTO _line;
         staged := staged || _line || E'\n';
     END LOOP;
     PERFORM haf_stats_app.detach_shared_batch_stage(_shared);
@@ -527,13 +532,16 @@ BEGIN
         CONTINUE WHEN _group = 'financial' AND to_regproc('haf_stats_app.process_financial') IS NULL;
         PERFORM haf_stats_app.process_processor_group(_group, _first, _last);
     END LOOP;
+    attaches := (SELECT COALESCE(string_agg(a.first_block || '-' || a.last_block || ':' || a.covered, ',' ORDER BY a.n), '')
+                 FROM hafd.ci_stage_attaches AS a);
     RETURN NEXT;
 END;
 $fn$;
 
 SAVEPOINT ci_haf_stage;
 SET ROLE haf_stats_owner;
-SELECT s.ops_source AS own_source, s.staged AS own_staged, s.copied AS own_copied, pg_temp.ci_written() AS own_written
+SELECT s.ops_source AS own_source, s.staged AS own_staged, s.copied AS own_copied, s.attaches AS own_attaches,
+       pg_temp.ci_written() AS own_written
 FROM pg_temp.ci_sync(6500, 6636) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
@@ -568,6 +576,9 @@ VOLATILE
 AS $$
 BEGIN
     UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = _context AND NOT operation_stage_consumer;
+    INSERT INTO hafd.ci_stage_attaches
+    SELECT COUNT(*) + 1, _first_block, _last_block, _last_block <= current_setting('ci.haf_stage_last')::INT
+    FROM hafd.ci_stage_attaches;
     IF _last_block > current_setting('ci.haf_stage_last')::INT THEN
         RETURN NULL;
     END IF;
@@ -615,7 +626,8 @@ END;
 $revoke$;
 
 SET ROLE haf_stats_owner;
-SELECT s.ops_source AS stage_source, s.staged AS stage_staged, s.copied AS stage_copied, pg_temp.ci_written() AS stage_written
+SELECT s.ops_source AS stage_source, s.staged AS stage_staged, s.copied AS stage_copied, s.attaches AS stage_attaches,
+       pg_temp.ci_written() AS stage_written
 FROM pg_temp.ci_sync(6500, 6636) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
@@ -623,30 +635,47 @@ ROLLBACK TO SAVEPOINT ci_haf_stage;
 SET ROLE haf_stats_owner;
 SELECT set_config('ci.haf_stage_last', '2147483647', FALSE);
 UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
-SELECT s.ops_source AS gone_source, s.staged AS gone_staged, s.copied AS gone_copied, pg_temp.ci_written() AS gone_written
+SELECT s.ops_source AS gone_source, s.staged AS gone_staged, s.copied AS gone_copied, s.attaches AS gone_attaches,
+       pg_temp.ci_written() AS gone_written
 FROM pg_temp.ci_sync(6500, 6636, 0) AS s \gset
+RESET ROLE;
+ROLLBACK TO SAVEPOINT ci_haf_stage;
+
+SET ROLE haf_stats_owner;
+SELECT set_config('ci.haf_stage_last', '2147483647', FALSE);
+UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
+SELECT s.ops_source AS split_source, s.staged AS split_staged, s.copied AS split_copied, s.attaches AS split_attaches,
+       pg_temp.ci_written() AS split_written
+FROM pg_temp.ci_sync(6500, 6636, 6600) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
 SET ROLE haf_stats_owner;
 SELECT set_config('ci.haf_stage_last', '6600', FALSE);
 UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
-SELECT s.ops_source AS part_source, s.staged AS part_staged, s.copied AS part_copied, pg_temp.ci_written() AS part_written
+SELECT s.ops_source AS part_source, s.staged AS part_staged, s.copied AS part_copied, s.attaches AS part_attaches,
+       pg_temp.ci_written() AS part_written
 FROM pg_temp.ci_sync(6500, 6636) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
-CREATE TEMP TABLE ci_runs (name TEXT, source TEXT, expected_source TEXT, staged TEXT, written TEXT, copied BIGINT);
+-- Each run's stub coverage: NULL without a stub, else the last block it covers at the slot step and
+-- at the ops parts.
+CREATE TEMP TABLE ci_runs (name TEXT, source TEXT, expected_source TEXT, staged TEXT, written TEXT, copied BIGINT,
+                           attaches TEXT, slot_last INT, parts_last INT);
 INSERT INTO ci_runs VALUES
-('own', :'own_source', 'own', :'own_staged', :'own_written', :own_copied),
-('haf stage', :'stage_source', 'haf_stage', :'stage_staged', :'stage_written', :stage_copied),
-('stage gone', :'gone_source', 'haf_stage', :'gone_staged', :'gone_written', :gone_copied),
-('part cover', :'part_source', 'own', :'part_staged', :'part_written', :part_copied);
+('own', :'own_source', 'own', :'own_staged', :'own_written', :own_copied, :'own_attaches', NULL, NULL),
+('haf stage', :'stage_source', 'haf_stage', :'stage_staged', :'stage_written', :stage_copied, :'stage_attaches', 2147483647, 2147483647),
+('stage gone', :'gone_source', 'haf_stage', :'gone_staged', :'gone_written', :gone_copied, :'gone_attaches', 2147483647, 0),
+('part gone', :'split_source', 'haf_stage', :'split_staged', :'split_written', :split_copied, :'split_attaches', 2147483647, 6600),
+('part cover', :'part_source', 'own', :'part_staged', :'part_written', :part_copied, :'part_attaches', 6600, 6600);
 
 DO $compare$
 DECLARE
     _own ci_runs;
     _run ci_runs;
+    _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _attaches TEXT;
 BEGIN
     SELECT * INTO _own FROM ci_runs WHERE name = 'own';
     IF split_part(_own.staged, E'\n', 1) <> 'authored_ops,custom_json_ops,exact_rc,ops'
@@ -657,24 +686,31 @@ BEGIN
         IF _run.source IS DISTINCT FROM _run.expected_source THEN
             RAISE EXCEPTION 'FAIL: %: the batch''s ops source is %, not %', _run.name, _run.source, _run.expected_source;
         END IF;
-        -- The slot holds the batch's ops only when they were not read from HAF's stage.
-        IF (_run.copied = 0) <> (_run.expected_source = 'haf_stage') THEN
-            RAISE EXCEPTION 'FAIL: %: % ops rows were copied into the slot', _run.name, _run.copied;
+        IF _run.copied <> _own.copied THEN
+            RAISE EXCEPTION 'FAIL: %: % ops rows were copied into the slot, not own''s %', _run.name, _run.copied, _own.copied;
         END IF;
-        -- In stage gone no group could attach the ops stage: each staged its own copy.
-        IF _run.name = 'stage gone' THEN
-            IF split_part(_run.staged, E'\n', 1) <> 'authored_ops,custom_json_ops,exact_rc'
-               OR substr(_run.staged, length(split_part(_run.staged, E'\n', 1)) + 2)
-                  <> regexp_replace(substr(_own.staged, length(split_part(_own.staged, E'\n', 1)) + 2), 'ops\|[^\n]*\n$', '') THEN
-                RAISE EXCEPTION 'FAIL: stage gone: the groups attached other stages than own''s but ops, or other rows:%', E'\n' || _run.staged || 'own:' || E'\n' || _own.staged;
-            END IF;
-        ELSIF _run.staged <> _own.staged THEN
+        -- The slot step's attach of the batch, then, once it covered the batch, each ops part's of
+        -- its sub-range, as stage_shared_batch splits it: 137 blocks into parts of 34-35.
+        _attaches := CASE WHEN _run.slot_last IS NOT NULL THEN '6500-6636:' || (6636 <= _run.slot_last) END;
+        IF 6636 <= _run.slot_last THEN
+            SELECT _attaches || string_agg(',' || f || '-' || t || ':' || (t <= _run.parts_last), '' ORDER BY k)
+            INTO _attaches
+            FROM generate_series(0, _parts - 1) AS k
+            CROSS JOIN LATERAL (SELECT 6500 + 137 * k / _parts AS f, 6500 + 137 * (k + 1) / _parts - 1 AS t) AS r;
+        END IF;
+        IF _run.attaches IS DISTINCT FROM COALESCE(_attaches, '') THEN
+            RAISE EXCEPTION 'FAIL: %: HAF''s stage was attached as %, not as %', _run.name, _run.attaches, COALESCE(_attaches, '');
+        END IF;
+        IF _run.name = 'part gone' AND (_run.attaches !~ ':true,[^,]*:false' OR _run.attaches !~ '^6500-6636:true,[^,]*:true') THEN
+            RAISE EXCEPTION 'FAIL: part gone: the stub did not cover some ops parts and not others: %', _run.attaches;
+        END IF;
+        IF _run.staged <> _own.staged THEN
             RAISE EXCEPTION 'FAIL: %: the groups read other staged rows than own''s:%', _run.name, E'\n' || _run.staged || 'own:' || E'\n' || _own.staged;
         END IF;
         IF _run.written <> _own.written THEN
             RAISE EXCEPTION 'FAIL: %: the groups wrote other rows than own''s:%', _run.name, E'\n' || _run.written || 'own:' || E'\n' || _own.written;
         END IF;
-        RAISE NOTICE '%: blocks 6500-6636 staged from %, the groups'' tables equal own''s', _run.name, _run.source;
+        RAISE NOTICE '%: blocks 6500-6636 copied from % (attaches: %), the staged rows and the groups'' tables equal own''s', _run.name, _run.source, _run.attaches;
     END LOOP;
 END;
 $compare$;

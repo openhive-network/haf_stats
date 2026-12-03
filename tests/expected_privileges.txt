@@ -34,7 +34,7 @@ function haf_stats_app.fill_batch_authored_ops() | owner=haf_stats_owner | secde
 function haf_stats_app.fill_batch_custom_json_ops() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_exact_rc(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_ops(_first_block integer, _last_block integer, _types integer[], _full_set boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.fill_shared_batch_ops(_first_block integer, _last_block integer, _types integer[]) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.fill_shared_batch_ops(_first_block integer, _last_block integer, _types integer[], _stage regclass) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.finalize_active_users_before(_keep date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.finish_block_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.finish_parallel_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -137,7 +137,6 @@ function haf_stats_app.top_accounts_window(_from date, _to date, _now date, OUT 
 function haf_stats_app.top_accounts_window_retained(_from date, _to date, _now date, _kept_from date, OUT lead_from date, OUT lead_to date, OUT trail_from date, OUT trail_to date, OUT mm_from date, OUT mm_to date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.try_jsonb(_txt text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.upgrade_daily_retention(IN _commit boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.view_haf_staged_ops(_stage regclass, _types integer[]) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.wait_for_hivemind(_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_endpoints.get_account_community_activity(account text, from_date text, to_date text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_endpoints.get_account_content_stats(account text, from_date text, to_date text, granularity text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
