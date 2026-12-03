@@ -81,7 +81,8 @@ measures the range processor's ("processed in"), and what bounds them:
     haf_stats_batch_phases {"first_block":..,"last_block":..,"seconds":{"begin":..,
                             "staging":..,"groups":..,"finish":..},"stage_seconds":..,
                             "stage_level_seconds":[..],"stage_chain_seconds":[[..],..],
-                            "group_seconds":{"financial":..,..},"critical":"custom_json_0"}
+                            "group_seconds":{"financial":..,..},"critical":"custom_json_0",
+                            "ops_source":"haf_stage"}
 
 "begin" runs from the call to the staging's dispatch: begin_parallel_range, and on the first
 batch the query for the groups and staging steps. "staging" is the wait for the staging ahead
@@ -92,10 +93,14 @@ the slowest reader part's. Those two may be of different chains, so they need no
 and may add up to more than "stage_seconds". "stage_chain_seconds" traces the paths: for a split
 staging, each chain's round trips' seconds in chain order (chain k's ops part k, then its parts k
 of authored_ops and exact_rc), so the chain with the largest sum is the one that bounded the
-staging after the slot; it is empty for a staging in one round trip. "group_seconds" each
-group's time on its worker connection (its haf_stats_app.processor_group_progress row, as
-finish_parallel_range returns them; a group that applied the batch in an earlier delivery
-reports that delivery's). A batch staged ahead takes the longer of its groups and the next
+staging after the slot; it is empty for a staging in one round trip. "ops_source" is where the
+batch's ops were read from: "haf_stage" when HAF's shared operation stage (haf#561) covered the
+batch as it was staged, so its ops parts copied nothing and every reader attached HAF's stage
+(db/process_block_range.sql, "Shared batch staging"), "own" otherwise. A reader that finds HAF's
+stage gone since then stages its own ops from hafd.operations, and its INFO line says so.
+"group_seconds" each group's time on its worker connection (its
+haf_stats_app.processor_group_progress row, as finish_parallel_range returns them; a group that
+applied the batch in an earlier delivery reports that delivery's). A batch staged ahead takes the longer of its groups and the next
 batch's staging, so "critical" names the longest of the groups and "staging". With
 haf_stats.processor_timings on, the staging ahead also logs its steps' timings under the range it
 staged, which may be a range the driver never delivers. scripts/processor_timings_report.py reads
@@ -145,7 +150,7 @@ SESSION_LOCK_SQL = (Path(__file__).resolve().parent.parent / "db" / "legacy_loop
 _BEGIN_SQL = ("SET LOCAL idle_in_transaction_session_timeout = 0;"
               " SELECT haf_stats_app.begin_parallel_range(%s, %s)")
 _STAGE_SQL = "SELECT haf_stats_app.stage_shared_batch(%s, %s, %s)"
-_STAGED_SQL = "SELECT haf_stats_app.shared_batch_complete(%s, %s)"
+_STAGED_SQL = "SELECT haf_stats_app.shared_batch_ops_source(%s, %s)"
 _GROUP_SQL = "SELECT haf_stats_app.process_processor_group(%s, %s, %s)"
 _RETENTION_SQL = "BEGIN; SELECT haf_stats_app.process_parallel_retention(%s, %s); COMMIT"
 
@@ -174,6 +179,8 @@ class RetentionsFailed(Exception):
 class _Staged(NamedTuple):
     first_block: int
     last_block: int
+    # Where the batch's groups read its ops from: "own" or "haf_stage" (shared_batch_ops_source).
+    ops_source: str
     seconds: float
     # Each round trip's seconds, in order.
     level_seconds: tuple[float, ...]
@@ -285,13 +292,15 @@ class ParallelCoordinator:
         params = _worker_connection_params(conn)
         if staged_ahead is not None and (staged_ahead.first_block, staged_ahead.last_block) == (first_block, last_block):
             stage_seconds, level_seconds = staged_ahead.seconds, staged_ahead.level_seconds
-            chain_seconds = staged_ahead.chain_seconds
+            chain_seconds, ops_source = staged_ahead.chain_seconds, staged_ahead.ops_source
         else:
             own_staging_started = time.monotonic()
-            _, level_seconds, chain_seconds = self._stage(
-                params, "batch staging steps", self._stage_phases(), first_block, last_block
+            staged_source, level_seconds, chain_seconds = self._stage(
+                params, "batch staging steps", self._stage_phases(), first_block, last_block, check=_STAGED_SQL
             )
             stage_seconds = time.monotonic() - own_staging_started
+            # A range the staging did not complete is staged by each group for itself.
+            ops_source = staged_source or "own"
         self._stage_seconds = stage_seconds
         groups_started = time.monotonic()
         self._batch_blocks = max(self._batch_blocks, last_block - first_block + 1)
@@ -318,6 +327,7 @@ class ParallelCoordinator:
             "stage_chain_seconds": [[round(seconds, 6) for seconds in chain] for chain in chain_seconds],
             "group_seconds": {g: None if t is None else round(t, 6) for g, t in group_seconds.items()},
             "critical": _critical(stage_seconds, group_seconds),
+            "ops_source": ops_source,
         }))
 
     def _run_at_once(
@@ -359,16 +369,16 @@ class ParallelCoordinator:
         first_block: int,
         last_block: int,
         check: str | None = None,
-    ) -> tuple[bool, tuple[float, ...], tuple[tuple[float, ...], ...]]:
-        """The staging steps for the range, phase by phase; then whether `check` found the range
-        staged, each round trip's seconds -- of a phase of several chains, each level's of the
-        slowest chain at that level -- and each chain's round trips' seconds, for the phases of
-        several chains. Every share of each chain's last round trip in the last phase
-        runs `check` after its own steps: the share whose check runs last sees what every share
-        committed."""
+    ) -> tuple[str | None, tuple[float, ...], tuple[tuple[float, ...], ...]]:
+        """The staging steps for the range, phase by phase; then the value `check` found -- the
+        ops source of the range once it is staged, None while it is not (or without a check) --
+        each round trip's seconds -- of a phase of several chains, each level's of the slowest
+        chain at that level -- and each chain's round trips' seconds, for the phases of several
+        chains. Every share of each chain's last round trip in the last phase runs `check` after
+        its own steps: the share whose check runs last sees what every share committed."""
         if self._executor is None:
             raise RuntimeError("the coordinator has no executor")
-        complete: list[Any] = []
+        checked: list[Any] = []
         seconds: list[float] = []
         chain_seconds: list[tuple[float, ...]] = []
         for i, chains in enumerate(phases):
@@ -381,9 +391,9 @@ class ParallelCoordinator:
                     for chain in chains
                 ])
                 chain_seconds += [tuple(levels) for _, levels in runs]
-            complete = [value for values, _ in runs for value in values]
+            checked = [value for values, _ in runs for value in values]
             seconds += [max(level) for level in zip_longest(*(levels for _, levels in runs), fillvalue=0.0)]
-        return any(complete), tuple(seconds), tuple(chain_seconds)
+        return next((value for value in checked if value is not None), None), tuple(seconds), tuple(chain_seconds)
 
     def _run_chain(
         self,
@@ -482,12 +492,12 @@ class ParallelCoordinator:
         last_block: int,
     ) -> _Staged | None:
         started = time.monotonic()
-        complete, level_seconds, chain_seconds = self._stage(
+        ops_source, level_seconds, chain_seconds = self._stage(
             params, "batch staging ahead", phases, first_block, last_block, check=_STAGED_SQL
         )
-        if not complete:
+        if ops_source is None:
             return None
-        return _Staged(first_block, last_block, time.monotonic() - started, level_seconds, chain_seconds)
+        return _Staged(first_block, last_block, ops_source, time.monotonic() - started, level_seconds, chain_seconds)
 
     @staticmethod
     def _begin(cur: _Cursor, first_block: int, last_block: int) -> bool:

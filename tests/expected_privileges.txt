@@ -5,6 +5,7 @@ function haf_stats_app.account_op_seq_range(_account_id integer, _from_block int
 function haf_stats_app.allow_processing() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.apply_schema_migration(_needed boolean, _ddl text, _what text, _lock_timeout text, _attempts integer) | owner=haf_stats_owner | secdef=false | acl=<owner only>
 function haf_stats_app.assert_op_types(_fatal_scan_includes_endpoints boolean, _bypass_fatal boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.attach_haf_operation_stage(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.attach_shared_batch_stage(_first_block integer, _last_block integer, _stages text[]) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.backfill_rc_exact(_day date) | owner=haf_stats_owner | secdef=false | acl=<owner only>
 function haf_stats_app.backfill_rollup_if_column_null(_rollup regclass, _sentinel_col text, _refresh_call text) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -38,10 +39,12 @@ function haf_stats_app.finalize_active_users_before(_keep date) | owner=haf_stat
 function haf_stats_app.finish_block_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.finish_parallel_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.get_required_authorities_safe(_body jsonb) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.haf_operation_stage_consumer() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.hivemind_behind(_last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.hivemind_unusable_reason() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.hivemind_usable_through() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.is_community_name(_name text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
+function haf_stats_app.join_haf_operation_stage(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.main(IN _context hafd.context_name) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.max_interaction_ops() | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.merge_retired_custom_json() | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -119,6 +122,7 @@ function haf_stats_app.set_daily_retention_floor(_daily_table text, _kept_from d
 function haf_stats_app.shared_batch_body_types() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_complete(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_ops_parts() | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.shared_batch_ops_source(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_parted_stages() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_slot(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_stage_chains() | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -133,6 +137,7 @@ function haf_stats_app.top_accounts_window(_from date, _to date, _now date, OUT 
 function haf_stats_app.top_accounts_window_retained(_from date, _to date, _now date, _kept_from date, OUT lead_from date, OUT lead_to date, OUT trail_from date, OUT trail_to date, OUT mm_from date, OUT mm_to date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.try_jsonb(_txt text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.upgrade_daily_retention(IN _commit boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.view_haf_staged_ops(_stage regclass, _types integer[]) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.wait_for_hivemind(_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_endpoints.get_account_community_activity(account text, from_date text, to_date text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_endpoints.get_account_content_stats(account text, from_date text, to_date text, granularity text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE

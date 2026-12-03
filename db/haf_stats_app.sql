@@ -561,7 +561,8 @@ $$;
 --
 -- begin_parallel_range returns FALSE, having done nothing, outside MASSIVE_PROCESSING: the
 -- caller then hands the range to process_blocks, so live sync keeps the single-session path.
--- Otherwise it makes process_blocks' preparations and returns TRUE. finish_parallel_range
+-- Otherwise it makes process_blocks' preparations, makes haf_stats a consumer of HAF's operation
+-- stage where HAF has one (join_haf_operation_stage), and returns TRUE. finish_parallel_range
 -- raises unless every group has applied the range, so the driver's commit -- which moves the
 -- HAF context -- can only follow a fully applied batch; then it does what process_block_range
 -- does after its groups but the daily retention, and records the batch as process_blocks does. It
@@ -606,6 +607,8 @@ BEGIN
     PERFORM haf_stats_app.require_content_source(_first_block, _last_block);
     -- Session-scoped, as process_blocks sets it; process_blocks restores it outside massive sync.
     PERFORM set_config('synchronous_commit', 'off', FALSE);
+    -- Here, in the transaction that holds the context's row, not on a worker (#182).
+    PERFORM haf_stats_app.join_haf_operation_stage(_first_block, _last_block);
     RETURN TRUE;
 END;
 $$;

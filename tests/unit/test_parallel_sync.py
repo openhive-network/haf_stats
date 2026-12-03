@@ -4,7 +4,7 @@ fake database; and the wiring in scripts/process_blocks.sh that hands it to the 
 What the fake stands in for is only the SQL interface the coordinator drives
 (begin_parallel_range, processor_groups, shared_batch_stage_levels, shared_batch_stage_chains,
 stage_shared_batch,
-shared_batch_complete, process_processor_group, finish_parallel_range, process_parallel_retention,
+shared_batch_ops_source, process_processor_group, finish_parallel_range, process_parallel_retention,
 process_blocks). Whether those functions keep the batch all-or-nothing in PostgreSQL is the synced
 lane's check
 (tests/ci_parallel_sync_equality.sh); this file checks that the coordinator calls them so that
@@ -88,8 +88,11 @@ class FakeDb:
         retention_failures: int = 1,
         stage_chains: list[list[list[str]]] | None = None,
         step_delays: dict[str, float] | None = None,
+        ops_source: str = "own",
     ) -> None:
         self.massive = massive
+        # What shared_batch_ops_source reports for a range staged complete.
+        self.ops_source = ops_source
         self.stage_chains = STAGE_CHAINS if stage_chains is None else stage_chains
         # The daily retentions of the first retention_failures batches from this first block fail.
         self.fail_retention_from = fail_retention_from
@@ -130,6 +133,9 @@ class FakeDb:
     def complete(self, first: int, last: int) -> bool:
         with self.lock:
             return {step for step, f, l in self.staged if (f, l) == (first, last)} == set(STAGE_STEPS)
+
+    def staged_source(self, first: int, last: int) -> str | None:
+        return self.ops_source if self.complete(first, last) else None
 
     def record(self, name: str, event: str) -> None:
         with self.lock:
@@ -225,11 +231,11 @@ class FakeConn:
                 first, last = params[:2]
                 del params[:2]
                 self.retain(first, last)
-            elif "shared_batch_complete" in statement:
+            elif "shared_batch_ops_source" in statement:
                 assert self.pending is None, "the staging check inside a transaction"
                 first, last = params[:2]
                 del params[:2]
-                row = (self.db.complete(first, last),)
+                row = (self.db.staged_source(first, last),)
             else:
                 assert self.pending == "", "a statement outside its BEGIN block"
                 name, first, last = params[:3]
@@ -1019,6 +1025,29 @@ def test_staging_is_the_critical_part_when_no_group_takes_longer(capsys: pytest.
     [record] = _batch_lines(capsys.readouterr().out)
     assert record["group_seconds"]["network"] is None
     assert record["critical"] == "staging"
+
+
+@pytest.mark.parametrize("ops_source", ["own", "haf_stage"])
+def test_every_massive_batch_reports_where_its_ops_were_read_from(
+    capsys: pytest.CaptureFixture[str], ops_source: str
+) -> None:
+    # The first batch stages its own range, the second was staged ahead: each reports the source
+    # its staging recorded.
+    db = FakeDb(ops_source=ops_source)
+    c = coordinator(db)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    assert [r["ops_source"] for r in _batch_lines(capsys.readouterr().out)] == [ops_source, ops_source]
+
+
+def test_a_batch_its_staging_did_not_complete_reports_its_groups_own_ops(capsys: pytest.CaptureFixture[str]) -> None:
+    # Past HAF's irreversible block nothing is staged, whatever HAF stages: each group stages its own.
+    db = FakeDb(ops_source="haf_stage", irreversible=5000)
+    coordinator(db).process(driver_conn(db), 1, 10000)
+
+    [record] = _batch_lines(capsys.readouterr().out)
+    assert record["ops_source"] == "own"
 
 
 def test_a_live_batch_reports_no_phases(capsys: pytest.CaptureFixture[str]) -> None:
