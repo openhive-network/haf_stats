@@ -94,10 +94,11 @@ and may add up to more than "stage_seconds". "stage_chain_seconds" traces the pa
 staging, each chain's round trips' seconds in chain order (chain k's ops part k, then its parts k
 of authored_ops and exact_rc), so the chain with the largest sum is the one that bounded the
 staging after the slot; it is empty for a staging in one round trip. "ops_source" is where the
-batch's ops were read from: "haf_stage" when HAF's shared operation stage (haf#561) covered the
-batch as it was staged, so its ops parts copied nothing and every reader attached HAF's stage
-(db/process_block_range.sql, "Shared batch staging"), "own" otherwise. A reader that finds HAF's
-stage gone since then stages its own ops from hafd.operations, and its INFO line says so.
+batch's ops parts copied its ops from: "haf_stage" when HAF's shared operation stage (haf#561)
+covered the batch as it was staged, "own" (hafd.operations) otherwise; every reader reads the
+slot's copy either way (db/process_block_range.sql, "Shared batch staging"). An ops part that
+finds HAF's stage gone since then copies its sub-range from hafd.operations, and its INFO line
+says so.
 "group_seconds" each group's time on its worker connection (its
 haf_stats_app.processor_group_progress row, as finish_parallel_range returns them; a group that
 applied the batch in an earlier delivery reports that delivery's). A batch staged ahead takes the longer of its groups and the next
@@ -179,7 +180,7 @@ class RetentionsFailed(Exception):
 class _Staged(NamedTuple):
     first_block: int
     last_block: int
-    # Where the batch's groups read its ops from: "own" or "haf_stage" (shared_batch_ops_source).
+    # Where the batch's ops parts copied its ops from: "own" or "haf_stage" (shared_batch_ops_source).
     ops_source: str
     seconds: float
     # Each round trip's seconds, in order.

@@ -710,19 +710,19 @@ $$;
 -- truncated in the loading transaction, and the parts load the one table at once, each in a
 -- transaction of its own, while only the slot step truncates it.
 --
--- On a HAF with its shared operation stage (haf#561), a batch's ops need not be copied at all
--- (#182). The slot step decides, once per batch, where its ops stage's rows are read from, and
--- records it as the ops_source of its marker, of every ops part's and of the ops stage's: 'haf_stage'
--- when attach_haf_operation_stage covers the whole batch then, 'own' otherwise. For a 'haf_stage'
--- batch the ops parts load nothing and only mark themselves, with the full set's op types as
--- always, and the slot's ops table stays empty. Every later reader of the ops stage -- each
--- authored_ops and exact_rc part, and each group (attach_shared_batch_stage) -- attaches HAF's stage
--- itself, in its own transaction, as it would read the shared table: HAF's view lives only in the
--- transaction that attached it, and its chunks stay locked against their drop only until then. A
--- reader whose attach no longer covers its range -- HAF dropped a chunk since the slot step, its
--- byte cap no longer retaining haf_stats -- stages its range's ops itself from hafd.operations, as
--- a group finding no shared stage does: the same rows, read the old way, for its whole range.
--- haf_stats never reads part of a range from HAF's stage and the rest from elsewhere.
+-- On a HAF with its shared operation stage (haf#561), a batch's ops are copied from that stage,
+-- not from hafd.operations (#182, #183). The slot step decides, once per batch, where its ops parts
+-- copy from, and records it as the ops_source of its marker, of every ops part's and of the ops
+-- stage's: 'haf_stage' when attach_haf_operation_stage covers the whole batch then, 'own'
+-- otherwise. For a 'haf_stage' batch each ops part attaches HAF's stage for its own sub-range, in
+-- its own transaction -- HAF's view lives only in the transaction that attached it, and its chunks
+-- stay locked against their drop only until then -- and fills its share of the slot's ops table
+-- from it (fill_shared_batch_ops), the same rows a copy from hafd.operations gives. A part whose
+-- attach no longer covers its sub-range -- HAF dropped a chunk since the slot step, its byte cap no
+-- longer retaining haf_stats -- copies that whole sub-range from hafd.operations; no sub-range is
+-- read partly from each. Every reader of the ops stage reads the slot's table either way, with its
+-- index and statistics: HAF's chunks have neither, so a group reading them scanned whole chunks
+-- for its few types, and ran slower than on the slot's copy (#183).
 -- ---------------------------------------------------------------------------
 
 -- Before #148 there was one set of shared tables, emptied by DELETE.
@@ -787,8 +787,8 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_marker (
     last_block INT NOT NULL,
     -- The ops stage's and its parts' op types (batch_op_types); NULL for the others.
     op_types INT [],
-    -- Where the ops stage's rows are read from, on the slot's, the ops parts' and the ops stage's
-    -- rows: the slot's ops table, or HAF's operation stage. NULL for the others.
+    -- Where the ops parts copy the ops stage's rows from, on the slot's, the ops parts' and the ops
+    -- stage's rows: hafd.operations ('own'), or HAF's operation stage. NULL for the others.
     ops_source TEXT CHECK (ops_source IN ('own', 'haf_stage')),
     PRIMARY KEY (slot, stage)
 );
@@ -928,6 +928,10 @@ $$;
 -- keeps its body keeps no signers, which fill_batch_authored_ops reads from the body as on the temp
 -- table. op_bytes is computed from the body either way. Returns the number of rows loaded.
 --
+-- Read from hafd.operations, or, given _stage, from HAF's staged operations of the range
+-- (attach_haf_operation_stage) and nothing else: their id is the op's hafd.operations id and their
+-- created_at its block's time, so the rows are the same.
+--
 -- Plain hive.get_required_authorities first, in one subtransaction for the whole statement, and
 -- only if it fails the per-op get_required_authorities_safe, as fill_batch_authored_ops does: an
 -- op whose authorities cannot be computed gets no signer, and the first run's rows roll back with
@@ -936,7 +940,8 @@ DROP FUNCTION IF EXISTS haf_stats_app.fill_shared_batch_ops;
 CREATE OR REPLACE FUNCTION haf_stats_app.fill_shared_batch_ops(
     _first_block INT,
     _last_block INT,
-    _types INT []
+    _types INT [],
+    _stage REGCLASS DEFAULT NULL
 )
 RETURNS BIGINT
 LANGUAGE plpgsql
@@ -946,41 +951,57 @@ DECLARE
     _body_types INT [] := haf_stats_app.shared_batch_body_types();
     _safe BOOLEAN := FALSE;
     _rows BIGINT;
+    -- The range's ops of _types, with their block's number and time.
+    _ops TEXT := CASE WHEN _stage IS NULL THEN
+        -- Driven from the range's blocks, as fill_batch_ops' full set is.
+        $ops$(SELECT o.id, b.num AS block_num, o.trx_in_block, o.op_type_id, b.created_at, o.body_value, o.custom_json_type_id
+              FROM hafd.blocks AS b
+              CROSS JOIN LATERAL (
+                  SELECT op.id, op.trx_in_block, op.op_type_id, op.body_value, op.custom_json_type_id
+                  FROM hafd.operations AS op
+                  WHERE op.id >= hafd.operation_id(b.num, 0)
+                    AND op.id < hafd.operation_id(b.num + 1, 0)
+                    AND op.op_type_id = ANY($3)
+                  OFFSET 0
+              ) AS o
+              WHERE b.num BETWEEN $1 AND $2)$ops$
+    ELSE format(
+        $ops$(SELECT s.id::BIGINT AS id, s.block_num::INT AS block_num, s.trx_in_block::SMALLINT AS trx_in_block,
+                     s.op_type_id::SMALLINT AS op_type_id, s.created_at::TIMESTAMP AS created_at,
+                     s.body_value::JSONB AS body_value, s.custom_json_type_id::SMALLINT AS custom_json_type_id
+              FROM %s AS s
+              WHERE s.block_num BETWEEN $1 AND $2
+                AND s.op_type_id = ANY($3))$ops$,
+        _stage)
+    END;
 BEGIN
     <<attempt>>
     LOOP
         BEGIN
-            -- Driven from the range's blocks, as fill_batch_ops' full set is.
-            INSERT INTO haf_stats_batch_ops
-                (op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value, op_bytes, custom_json_type_id, signers)
-            SELECT
-                o.id,
-                b.num,
-                o.trx_in_block,
-                o.op_type_id,
-                b.created_at,
-                b.created_at::DATE,
-                CASE WHEN k.kept THEN o.body_value END,
-                CASE WHEN ot.is_virtual IS NOT TRUE THEN octet_length(o.body_value::TEXT) END,
-                o.custom_json_type_id,
-                CASE WHEN NOT k.kept AND NOT ot.is_virtual THEN ARRAY(
-                    SELECT n.name FROM haf_stats_app.op_signers(o.op_type_id, ot.name, o.body_value, _safe) AS n (name)
-                ) END
-            FROM hafd.blocks AS b
-            CROSS JOIN LATERAL (
-                SELECT op.id, op.trx_in_block, op.op_type_id, op.body_value, op.custom_json_type_id
-                FROM hafd.operations AS op
-                WHERE op.id >= hafd.operation_id(b.num, 0)
-                  AND op.id < hafd.operation_id(b.num + 1, 0)
-                  AND op.op_type_id = ANY(_types)
-                OFFSET 0
-            ) AS o
-            LEFT JOIN hafd.operation_types AS ot ON ot.id = o.op_type_id
-            CROSS JOIN LATERAL (
-                SELECT o.op_type_id = ANY(_body_types)
-                       OR (o.op_type_id = 18 AND o.body_value ->> 'id' = 'community') AS kept
-            ) AS k
-            WHERE b.num BETWEEN _first_block AND _last_block;
+            EXECUTE format(
+                $ins$INSERT INTO haf_stats_batch_ops
+                    (op_id, block_num, trx_in_block, op_type_id, op_time, day, body_value, op_bytes, custom_json_type_id, signers)
+                SELECT
+                    o.id,
+                    o.block_num,
+                    o.trx_in_block,
+                    o.op_type_id,
+                    o.created_at,
+                    o.created_at::DATE,
+                    CASE WHEN k.kept THEN o.body_value END,
+                    CASE WHEN ot.is_virtual IS NOT TRUE THEN octet_length(o.body_value::TEXT) END,
+                    o.custom_json_type_id,
+                    CASE WHEN NOT k.kept AND NOT ot.is_virtual THEN ARRAY(
+                        SELECT n.name FROM haf_stats_app.op_signers(o.op_type_id, ot.name, o.body_value, $5) AS n (name)
+                    ) END
+                FROM %s AS o
+                LEFT JOIN hafd.operation_types AS ot ON ot.id = o.op_type_id
+                CROSS JOIN LATERAL (
+                    SELECT o.op_type_id = ANY($4)
+                           OR (o.op_type_id = 18 AND o.body_value ->> 'id' = 'community') AS kept
+                ) AS k$ins$,
+                _ops)
+            USING _first_block, _last_block, _types, _body_types, _safe;
             GET DIAGNOSTICS _rows = ROW_COUNT;
 
             EXIT attempt;
@@ -1077,42 +1098,8 @@ BEGIN
 END;
 $$;
 
--- Makes haf_stats_batch_ops, until the caller drops it, a temp view of HAF's staged operations
--- _stage (attach_haf_operation_stage) with the ops stage's columns, of its types: only the ops of
--- _types (HAF stages more types), op_time and day from the block's time, and op_bytes for the
--- non-virtual ops only, as fill_batch_ops computes them. Every op keeps its body and has no
--- signers, so fill_batch_authored_ops reads its signers from its body, as on the session-local
--- staging. op_bytes is computed by each query that reads it; join removal drops the type join from
--- the others.
+-- Before #183 the readers of a batch HAF's stage covered read it through this view.
 DROP FUNCTION IF EXISTS haf_stats_app.view_haf_staged_ops;
-CREATE OR REPLACE FUNCTION haf_stats_app.view_haf_staged_ops(
-    _stage REGCLASS,
-    _types INT []
-)
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    EXECUTE format(
-        $view$CREATE TEMP VIEW haf_stats_batch_ops AS
-        SELECT
-            s.id::BIGINT AS op_id,
-            s.block_num::INT AS block_num,
-            s.trx_in_block::SMALLINT AS trx_in_block,
-            s.op_type_id::SMALLINT AS op_type_id,
-            s.created_at::TIMESTAMP AS op_time,
-            s.created_at::DATE AS day,
-            s.body_value::JSONB AS body_value,
-            CASE WHEN ot.is_virtual IS NOT TRUE THEN octet_length(s.body_value::TEXT) END::INT AS op_bytes,
-            s.custom_json_type_id::SMALLINT AS custom_json_type_id,
-            NULL::TEXT [] AS signers
-        FROM %s AS s
-        LEFT JOIN hafd.operation_types AS ot ON ot.id = s.op_type_id
-        WHERE s.op_type_id = ANY(%L::INT [])$view$,
-        _stage, _types
-    );
-END;
-$$;
 
 -- The staging steps in levels: every step reads only the stages of the levels before it, so the
 -- steps of a level can run at once. scripts/haf_stats_parallel.py runs them one after another
@@ -1202,9 +1189,9 @@ AS $$
       AND m.stage IN ('ops', 'authored_ops', 'exact_rc', 'custom_json_ops');
 $$;
 
--- Where the groups of _first_block.._last_block read its ops from once every stage they read is
--- complete for exactly the range (shared_batch_complete): the ops stage's ops_source, 'own' or
--- 'haf_stage'. NULL while it is not complete.
+-- Where the ops parts of _first_block.._last_block copied its ops from once every stage a group
+-- reads is complete for exactly the range (shared_batch_complete): the ops stage's ops_source,
+-- 'own' or 'haf_stage'. NULL while it is not complete.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_ops_source;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_ops_source(
     _first_block INT,
@@ -1225,11 +1212,8 @@ $$;
 -- In the calling transaction, makes each of _stages that is complete for exactly
 -- _first_block.._last_block the batch's staging: haf_stats_batch_<stage> becomes a temp view of
 -- the stage's table in the slot that holds it, with the range GUCs its prepare_batch_* function
--- checks. The ops stage of a batch read from HAF's operation stage (ops_source 'haf_stage') is a
--- view of what attach_haf_operation_stage attaches for the range instead, and is not attached when
--- that attaches nothing: the group then stages its own copy, as without a shared stage. Returns the
--- stages it attached, for detach_shared_batch_stage. FOR SHARE: a step restaging a slot deletes its
--- rows first, so a stage is never attached while it is being replaced.
+-- checks. Returns the stages it attached, for detach_shared_batch_stage. FOR SHARE: a step
+-- restaging a slot deletes its rows first, so a stage is never attached while it is being replaced.
 DROP FUNCTION IF EXISTS haf_stats_app.attach_shared_batch_stage;
 CREATE OR REPLACE FUNCTION haf_stats_app.attach_shared_batch_stage(
     _first_block INT,
@@ -1243,7 +1227,6 @@ DECLARE
     _range_key TEXT := _first_block::TEXT || ':' || _last_block::TEXT;
     _stage haf_stats_app.shared_batch_marker;
     _attached TEXT [] := '{}';
-    _haf_stage REGCLASS;
 BEGIN
     FOR _stage IN
         SELECT m.*
@@ -1256,17 +1239,8 @@ BEGIN
     LOOP
         -- Each slot's copy of a stage is complete for the range; the first is read.
         CONTINUE WHEN _stage.stage = ANY(_attached);
-        IF _stage.ops_source = 'haf_stage' THEN
-            _haf_stage := haf_stats_app.attach_haf_operation_stage(_first_block, _last_block);
-            IF _haf_stage IS NULL THEN
-                RAISE INFO 'haf_stats: HAF''s operation stage no longer covers blocks %..%; this group stages their ops from hafd.operations', _first_block, _last_block;
-                CONTINUE;
-            END IF;
-            PERFORM haf_stats_app.view_haf_staged_ops(_haf_stage, _stage.op_types);
-        ELSE
-            EXECUTE format('CREATE TEMP VIEW %I AS SELECT * FROM haf_stats_app.%I',
-                           'haf_stats_batch_' || _stage.stage, format('shared_batch_%s_%s', _stage.stage, _stage.slot));
-        END IF;
+        EXECUTE format('CREATE TEMP VIEW %I AS SELECT * FROM haf_stats_app.%I',
+                       'haf_stats_batch_' || _stage.stage, format('shared_batch_%s_%s', _stage.stage, _stage.slot));
         PERFORM set_config('haf_stats.batch_' || _stage.stage || '_range', _range_key, TRUE);
         IF _stage.stage = 'ops' THEN
             PERFORM set_config('haf_stats.batch_ops_types', _stage.op_types::TEXT, TRUE);
@@ -1329,11 +1303,10 @@ DECLARE
     _part_steps TEXT [];
     _slot SMALLINT;
     _types INT [];
-    -- The batch's ops_source (shared_batch_marker), and, for a reader part of a 'haf_stage' batch,
-    -- HAF's staged operations of its sub-range, or whether it staged them itself instead.
+    -- The batch's ops_source (shared_batch_marker), and, for an ops part of a 'haf_stage' batch,
+    -- HAF's staged operations of its sub-range, or NULL when it copies them from hafd.operations.
     _source TEXT;
     _haf_stage REGCLASS;
-    _own_copy BOOLEAN := FALSE;
 BEGIN
     SELECT s.stage, k INTO _stage, _part
     FROM unnest(haf_stats_app.shared_batch_parted_stages()) AS s (stage)
@@ -1403,17 +1376,21 @@ BEGIN
             RAISE EXCEPTION 'haf_stats: blocks %..% have no shared slot for the % staging step', _first_block, _last_block, _step;
         END IF;
         _types := haf_stats_app.batch_op_types(NULL);
-        -- A 'haf_stage' batch's readers read HAF's stage: the part only marks itself.
-        IF _source IS DISTINCT FROM 'haf_stage' THEN
-            EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
-            PERFORM haf_stats_app.fill_shared_batch_ops(_part_from, _part_to, _types);
-            DROP VIEW pg_temp.haf_stats_batch_ops;
+        -- A sub-range of no block has no ops to copy from anywhere.
+        IF _source = 'haf_stage' AND _part_from <= _part_to THEN
+            _haf_stage := haf_stats_app.attach_haf_operation_stage(_part_from, _part_to);
+            IF _haf_stage IS NULL THEN
+                RAISE INFO 'haf_stats: HAF''s operation stage no longer covers blocks %..%; the % staging step of blocks %..% copies their ops from hafd.operations', _part_from, _part_to, _step, _first_block, _last_block;
+            END IF;
         END IF;
+        EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
+        PERFORM haf_stats_app.fill_shared_batch_ops(_part_from, _part_to, _types, _haf_stage);
+        DROP VIEW pg_temp.haf_stats_batch_ops;
     ELSE
         -- Ops part k's marker, not the ops stage's: part k reads only its rows, committed with that
         -- marker, so it need not wait for the other ops parts. FOR SHARE, as
         -- attach_shared_batch_stage reads a marker: the slot is not replaced under the part.
-        SELECT m.op_types, m.ops_source INTO _types, _source
+        SELECT m.op_types INTO _types
         FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.slot = _slot AND m.stage = 'ops_' || _part
           AND m.first_block = _first_block AND m.last_block = _last_block
@@ -1423,23 +1400,10 @@ BEGIN
         END IF;
         -- Only the part's own ops, as prepare_batch_ops would have staged them for its sub-range:
         -- a transaction lies in one block, so its shares and its signers' rows are the same
-        -- whichever block range it is staged in. From HAF's stage attached for the sub-range, or, when
-        -- it no longer covers it, staged from hafd.operations by prepare_batch_ops. From the slot's
-        -- table on their op ids, a filter of its scan, as it has no index until every ops part is in;
-        -- so also for a sub-range of no block, where a 'haf_stage' batch's empty table gives none.
-        IF _source = 'haf_stage' AND _part_from <= _part_to THEN
-            _haf_stage := haf_stats_app.attach_haf_operation_stage(_part_from, _part_to);
-            _own_copy := _haf_stage IS NULL;
-        END IF;
-        IF _own_copy THEN
-            RAISE INFO 'haf_stats: HAF''s operation stage no longer covers blocks %..%; the % staging step of blocks %..% stages their ops from hafd.operations', _part_from, _part_to, _step, _first_block, _last_block;
-            PERFORM haf_stats_app.prepare_batch_ops(_part_from, _part_to);
-        ELSIF _haf_stage IS NOT NULL THEN
-            PERFORM haf_stats_app.view_haf_staged_ops(_haf_stage, _types);
-        ELSE
-            EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I WHERE op_id >= %s AND op_id < %s',
-                           'shared_batch_ops_' || _slot, hafd.operation_id(_part_from, 0), hafd.operation_id(_part_to + 1, 0));
-        END IF;
+        -- whichever block range it is staged in. From the slot's table on their op ids, a filter of
+        -- its scan, as it has no index until every ops part is in.
+        EXECUTE format('CREATE TEMP VIEW haf_stats_batch_ops AS SELECT * FROM haf_stats_app.%I WHERE op_id >= %s AND op_id < %s',
+                       'shared_batch_ops_' || _slot, hafd.operation_id(_part_from, 0), hafd.operation_id(_part_to + 1, 0));
         PERFORM set_config('haf_stats.batch_ops_range', _part_from::TEXT || ':' || _part_to::TEXT, TRUE);
         PERFORM set_config('haf_stats.batch_ops_types', _types::TEXT, TRUE);
         IF _stage = 'authored_ops' THEN
@@ -1456,11 +1420,7 @@ BEGIN
             DROP VIEW pg_temp.haf_stats_batch_exact_rc;
             DROP VIEW pg_temp.haf_stats_batch_custom_json_ops;
         END IF;
-        IF _own_copy THEN
-            DROP TABLE pg_temp.haf_stats_batch_ops;
-        ELSE
-            DROP VIEW pg_temp.haf_stats_batch_ops;
-        END IF;
+        DROP VIEW pg_temp.haf_stats_batch_ops;
         PERFORM set_config('haf_stats.batch_ops_range', '', TRUE);
     END IF;
 
@@ -1476,15 +1436,12 @@ BEGIN
        ) = _parts THEN
         CASE _stage
         WHEN 'ops' THEN
-            -- A 'haf_stage' batch's table holds no row to index or analyze.
-            IF _source IS DISTINCT FROM 'haf_stage' THEN
-                -- Built once every part's rows are in, as on the temp table; every other part has
-                -- committed, so its SHARE lock waits for none of them.
-                EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON haf_stats_app.%I (op_type_id, op_id)',
-                               'shared_batch_ops_' || _slot || '_type_idx', 'shared_batch_ops_' || _slot);
-                -- Not body_value, as on the temp table, nor signers, which no plan filters on.
-                EXECUTE format('ANALYZE haf_stats_app.%I (op_id, block_num, trx_in_block, op_type_id, op_time, day, op_bytes)', 'shared_batch_ops_' || _slot);
-            END IF;
+            -- Built once every part's rows are in, as on the temp table; every other part has
+            -- committed, so its SHARE lock waits for none of them.
+            EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON haf_stats_app.%I (op_type_id, op_id)',
+                           'shared_batch_ops_' || _slot || '_type_idx', 'shared_batch_ops_' || _slot);
+            -- Not body_value, as on the temp table, nor signers, which no plan filters on.
+            EXECUTE format('ANALYZE haf_stats_app.%I (op_id, block_num, trx_in_block, op_type_id, op_time, day, op_bytes)', 'shared_batch_ops_' || _slot);
             INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, op_types, ops_source)
             VALUES (_slot, 'ops', _first_block, _last_block, _types, _source);
         WHEN 'authored_ops' THEN

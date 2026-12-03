@@ -1077,30 +1077,32 @@ load with plain INSERTs, not COPY FREEZE, which needs the table truncated in the
 transaction: four parts load the one table at once, and only the slot step truncates it.
 
 On a HAF with its shared operation stage ([haf#561](https://gitlab.syncad.com/hive/haf/-/work_items/561)),
-a batch's ops are not copied at all ([#182](https://gitlab.syncad.com/hive/haf_stats/-/issues/182)).
-`hived` stages `hafd.operations` once for every app, in frozen UNLOGGED 10,000-block chunks, and
-`hive.app_attach_staged_operations` returns a view over the chunks covering a range, or NULL. The
-slot step attaches it for the whole batch and records the answer as the batch's ops source: when the
-stage covers the batch, the ops parts load nothing and only mark themselves, and every reader of the
-ops stage, each authored_ops and exact_rc part and each group, attaches HAF's stage in its own
-transaction (the view and the locks that keep its chunks from being dropped last only that long)
-and reads it through `haf_stats_app.view_haf_staged_ops`. That view gives the ops stage's columns:
-only the types `haf_stats_app.batch_op_types()` stages, `op_time` and `day` from the block's time,
-`op_bytes` for non-virtual ops, and every body, so the authored_ops parts read signers from the
-bodies, as the session-local staging does. A batch the stage does not cover whole is staged as the
-slot's own copy, as before; there is no mixing within a batch. A reader whose attach no longer
-covers its range (HAF dropped a chunk since, its byte cap no longer retaining haf_stats) stages its
-range from `hafd.operations` itself and logs an INFO line saying so. On a HAF without the stage
-nothing changes. haf_stats becomes a consumer of the stage in the driver's transaction
-(`begin_parallel_range`): attaching updates the context's row, which that transaction holds while
-the workers run, so the workers attach only once that has committed, and the first batch is always
-the slot's own copy. Each batch's `haf_stats_batch_phases` line names its source, `"ops_source":
-"haf_stage"` or `"own"`. The staged rows and every group's writes are the same either way
-(`tests/ci_shared_ops_parts_equality.sql`, which stubs the attach over a copy of `hafd.operations`
-it then revokes every privilege on, so a staging that read it would fail). HAF's chunks have no
-`(op_type_id, op_id)` index: a group's query of a few types scans the batch's chunks, where it
-probed the slot table's index; and each query that reads `op_bytes` serializes the bodies it
-reads, where the copy did that once. Whether that beats the copy is the live measurement's question.
+a batch's ops are copied from that stage rather than from `hafd.operations`
+([#182](https://gitlab.syncad.com/hive/haf_stats/-/issues/182),
+[#183](https://gitlab.syncad.com/hive/haf_stats/-/issues/183)). `hived` stages `hafd.operations`
+once for every app, in frozen UNLOGGED 10,000-block chunks, and `hive.app_attach_staged_operations`
+returns a view over the chunks covering a range, or NULL. The slot step attaches it for the whole
+batch and records the answer as the batch's ops source. When the stage covers the batch, each ops
+part attaches it for its own sub-range, in its own transaction (the view and the locks that keep
+its chunks from being dropped last only that long), and fills its share of the slot's ops table
+from it with the same projection and filters as from `hafd.operations`: no scan of
+`hafd.operations`, and no hint bits or dirty pages set on it. A part whose attach no longer covers
+its sub-range (HAF dropped a chunk since, its byte cap no longer retaining haf_stats) copies that
+whole sub-range from `hafd.operations` and logs an INFO line saying so; no sub-range is read partly
+from each. A batch the stage does not cover whole is copied from `hafd.operations`, as before.
+Every reader, the authored_ops and exact_rc parts and the groups, reads the slot's table either
+way, with its `(op_type_id, op_id)` index, its statistics and its pruned bodies. Reading HAF's
+chunks directly ([#182](https://gitlab.syncad.com/hive/haf_stats/-/issues/182)) left the groups
+scanning whole unindexed, never-analyzed chunks for their few types, 1.5-2x slower than on the
+slot's copy. On a HAF without the stage nothing changes. haf_stats becomes a consumer of the stage
+in the driver's transaction (`begin_parallel_range`): attaching updates the context's row, which
+that transaction holds while the workers run, so the workers attach only once that has committed,
+and the first batch is always copied from `hafd.operations`. Each batch's `haf_stats_batch_phases`
+line names where its ops were copied from, `"ops_source": "haf_stage"` or `"own"`. The staged rows
+and every group's writes are the same either way (`tests/ci_shared_ops_parts_equality.sql`, which
+stubs the attach over a copy of `hafd.operations` it then revokes every privilege on, so a staging
+that read it would fail, and records each attach to check that only the slot step and the ops parts
+attach the stage).
 
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
