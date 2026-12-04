@@ -316,10 +316,10 @@ $shim$;
 
 -- The upgrade branch of the guarded migrations actually ran. (#96)
 --
--- tests/ci_break_schema.sql undid all 18 guarded upgrades before install-again: fourteen columns
--- dropped, rc_estimated put back, account_financial_daily put back in its TEXT
+-- tests/ci_break_schema.sql undid all 21 guarded upgrades before install-again: fourteen columns
+-- dropped, rc_estimated and the three vote count columns put back, account_financial_daily put back in its TEXT
 -- category/direction shape with one row, and both custom_json rollups put back on json_id TEXT
--- with one row each. Without break-schema only one of the 18 migration
+-- with one row each. Without break-schema only one of the 21 migration
 -- statements (comment_registry.community's ADD COLUMN) would run in CI, so a typo in any other, or
 -- a catalog test that is wrongly always-FALSE, would ship green. install-under-lock then proves the opposite
 -- direction -- that no guard fires once everything is applied (tests/ci_install_no_upgrade.sh).
@@ -349,7 +349,10 @@ BEGIN
         ('haf_stats_backend.account_cohort_retention', 'eligible_at_90d', TRUE),
         ('haf_stats_backend.author_cohort_retention', 'eligible_at_30d', TRUE),
         ('haf_stats_backend.author_cohort_retention', 'eligible_at_90d', TRUE),
-        ('haf_stats_backend.author_cohort_retention', 'eligible_at_180d', TRUE)
+        ('haf_stats_backend.author_cohort_retention', 'eligible_at_180d', TRUE),
+        ('haf_stats_backend.account_content_daily', 'votes_cast', FALSE),
+        ('haf_stats_backend.account_content_daily', 'votes_received', FALSE),
+        ('haf_stats_backend.post_engagement', 'vote_count', FALSE)
     ) AS t (rel, col, present)
     WHERE EXISTS (
         SELECT 1 FROM pg_attribute AS a
@@ -449,7 +452,21 @@ BEGIN
         RAISE EXCEPTION 'install: network_custom_json_daily''s id-leading index is not idx_ncj_custom_json_type_id_day on (custom_json_type_id, day)';
     END IF;
 
-    RAISE NOTICE 'install verified: install-again re-applied all 18 guarded upgrades (14 columns back, rc_estimated gone, account_financial_daily recreated compact and empty, both custom_json rollups converted to custom_json_type_id with their rows) and rebuilt both daily tables on their retention window';
+    -- The vote counts (#188): moved by key into their tables, the vote-only account-day gone.
+    IF (SELECT string_agg(format('%s/%s=%s/%s', v.account_id, v.day, v.votes_cast, v.votes_received), ',' ORDER BY v.account_id)
+        FROM haf_stats_backend.account_vote_daily AS v WHERE v.account_id IN (900904, 900905))
+       IS DISTINCT FROM '900904/2016-03-24=2/1,900905/2016-03-24=4/0'
+       OR (SELECT string_agg(format('%s/%s=%s', a.account_id, a.day, a.posts), ',')
+           FROM haf_stats_backend.account_content_daily AS a WHERE a.account_id IN (900904, 900905))
+          IS DISTINCT FROM '900905/2016-03-24=1'
+       OR (SELECT string_agg(format('%s/%s=%s', v.author_id, v.permlink, v.vote_count), ',')
+           FROM haf_stats_backend.post_engagement_votes AS v WHERE v.author_id = 900905)
+          IS DISTINCT FROM '900905/break-schema=3'
+       OR NOT EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement WHERE author_id = 900905 AND reply_count = 1) THEN
+        RAISE EXCEPTION 'install: break-schema''s vote counts are not in account_vote_daily and post_engagement_votes, or its vote-only account_content_daily row is left';
+    END IF;
+
+    RAISE NOTICE 'install verified: install-again re-applied all 21 guarded upgrades (14 columns back, rc_estimated and the three vote count columns gone, account_financial_daily recreated compact and empty, both custom_json rollups converted to custom_json_type_id with their rows) and rebuilt both daily tables on their retention window';
 END
 $upgraded$;
 

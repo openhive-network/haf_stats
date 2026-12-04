@@ -501,10 +501,18 @@ $$;
 --   users        account_cohort_*, active_users*: both read prepare_batch_authored_ops. A group
 --                per account shard (users_shards()), each writing only its accounts' rows; the
 --                last refreshes the rollups
+--   votes        content_votes: account_vote_daily, network_vote_daily, network_voter_daily,
+--                post_engagement_votes, engagement_vote_touched_days. Reads only the staged ops
+--                and the post_engagement rows from before the batch, or that content inserts in
+--                it, which it tells apart from the staged root comment ops however content's
+--                commit falls (process_content_votes). Before content, so that content_stats'
+--                engagement refresh in one session reads the batch's vote counts; in the
+--                parallel sync the refreshes are deferred
 --   content      community_registry before content_stats (a community registered in the batch
 --                must be in community_registry when the comment scan classifies posts
 --                addressed to it), content_stats before content_cohorts (which reads
---                network_author_daily)
+--                network_author_daily). Past 55M the vote side was most of this group's time
+--                when it was one group with votes (#188)
 --   custom_json  account_custom_json_*: reads prepare_batch_authored_ops, prepare_batch_exact_rc
 --                and prepare_batch_custom_json_ops. A group per account shard
 --                (custom_json_shards()), each writing only its accounts' rows
@@ -617,6 +625,29 @@ BEGIN
 END
 $$;
 
+-- A batch in flight under an install whose groups had no votes: its content group applied the
+-- batch's votes, so votes has applied what content has; and content's deferred refresh record
+-- stood for the vote rollup too, which process_content_votes now records under its own name.
+-- Before processor_groups() below names votes, which is how this tells such an install apart.
+DO $$
+BEGIN
+    IF to_regprocedure('haf_stats_app.processor_groups()') IS NOT NULL THEN
+        IF NOT 'votes' = ANY(haf_stats_app.processor_groups()) THEN
+            INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds)
+            SELECT 'votes', p.first_block, p.last_block, NULL
+            FROM haf_stats_app.processor_group_progress AS p
+            WHERE p.group_name = 'content'
+            ON CONFLICT (group_name) DO NOTHING;
+            INSERT INTO haf_stats_app.deferred_rollup_refreshes (processor, dirty_from)
+            SELECT 'process_content_votes', d.dirty_from
+            FROM haf_stats_app.deferred_rollup_refreshes AS d
+            WHERE d.processor = 'process_content_stats'
+            ON CONFLICT (processor) DO NOTHING;
+        END IF;
+    END IF;
+END
+$$;
+
 -- The groups in call order: the order process_block_range runs them in.
 DROP FUNCTION IF EXISTS haf_stats_app.processor_groups;
 CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups()
@@ -626,7 +657,7 @@ IMMUTABLE
 AS $$
     SELECT ARRAY['financial', 'users_ops']::TEXT []
            || haf_stats_app.users_shards()
-           || ARRAY['content']::TEXT []
+           || ARRAY['votes', 'content']::TEXT []
            || haf_stats_app.custom_json_shards()
            || ARRAY['network']::TEXT [];
 $$;
@@ -1567,7 +1598,8 @@ CREATE OR REPLACE FUNCTION haf_stats_app.run_processor_group(
     _group TEXT,
     _first_block INT,
     _last_block INT,
-    _shared TEXT [] DEFAULT '{}'
+    _shared TEXT [] DEFAULT '{}',
+    _batch_first INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -1585,6 +1617,8 @@ DECLARE
     _shard INT := COALESCE(array_position(haf_stats_app.users_shards(), _group),
                            array_position(haf_stats_app.custom_json_shards(), _group)) - 1;
 BEGIN
+    -- _batch_first is the first block of the batch _first_block.._last_block is the group's share
+    -- of, when an earlier delivery of the batch applied the rest (processor_group_from).
     -- Each IF _timed line reports the step above it and restarts the clock. The reads
     -- lists name the op types each step selects (see report_processor_timing). _shared names
     -- the stages attached from the shared batch staging (attach_shared_batch_stage): their
@@ -1612,11 +1646,15 @@ BEGIN
         IF _timed THEN _t := haf_stats_app.report_processor_timing('process_account_cohorts', _first_block, _last_block, _t, '{account_created_operation}', NULL, _shard); END IF;
         PERFORM haf_stats_app.process_active_users(_first_block, _last_block, _shard);
         IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_active_users', _first_block, _last_block, _t, '{}', NULL, _shard); END IF;
+    WHEN 'votes' THEN
+        PERFORM haf_stats_app.process_content_votes(_first_block, _last_block, _batch_first);
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_content_votes', _first_block, _last_block, _t, '{vote_operation,comment_operation}', NULL); END IF;
     WHEN 'content' THEN
         PERFORM haf_stats_app.process_community_registry(_first_block, _last_block);
         IF _timed THEN _t := haf_stats_app.report_processor_timing('process_community_registry', _first_block, _last_block, _t, '{account_created_operation,custom_json_operation}', NULL); END IF;
-        PERFORM haf_stats_app.process_content_stats(_first_block, _last_block);
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('process_content_stats', _first_block, _last_block, _t, '{vote_operation,comment_operation,delete_comment_operation,ineffective_delete_comment_operation}', NULL); END IF;
+        -- The votes group applies the batch's vote ops.
+        PERFORM haf_stats_app.process_content_stats(_first_block, _last_block, FALSE);
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('process_content_stats', _first_block, _last_block, _t, '{comment_operation,delete_comment_operation,ineffective_delete_comment_operation}', NULL); END IF;
         PERFORM haf_stats_app.process_content_cohorts(_first_block, _last_block);
         IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_content_cohorts', _first_block, _last_block, _t, '{comment_operation}', NULL); END IF;
     WHEN 'custom_json_shard' THEN
@@ -1687,7 +1725,7 @@ BEGIN
     -- starts past the batch's first block stages its own copy.
     _shared := haf_stats_app.attach_shared_batch_stage(_from, _last_block,
                                                        ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops']);
-    PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block, _shared);
+    PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block, _shared, _first_block);
     PERFORM haf_stats_app.detach_shared_batch_stage(_shared);
 
     INSERT INTO haf_stats_app.processor_group_progress AS p (group_name, first_block, last_block, seconds)
@@ -1762,7 +1800,7 @@ BEGIN
     FOREACH _group IN ARRAY haf_stats_app.processor_groups() LOOP
         _from := haf_stats_app.processor_group_from(_group, _first_block, _last_block);
         IF _from IS NOT NULL THEN
-            PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block);
+            PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block, '{}', _first_block);
         END IF;
     END LOOP;
     PERFORM haf_stats_app.run_daily_retention(_first_block, _last_block);

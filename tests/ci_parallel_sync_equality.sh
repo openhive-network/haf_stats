@@ -26,22 +26,23 @@
 #             that fail the network group once, on the first network_op_daily row of
 #             FAIL_BLOCK's day, the custom_json_1 shard of the custom_json group once, on its
 #             first account_custom_json_daily row in the batch holding that day's first block,
-#             and the users_1 shard of the users group once, on its first active_users_daily row
-#             in that batch.
+#             the users_1 shard of the users group once, on its first active_users_daily row
+#             in that batch, and the votes group once, on its first account_vote_daily row in
+#             that batch, so that the content group commits the batch's posts without its votes.
 #             The driver must stop on one of them (a group dealt after a failed one on its
 #             connection does not run) with the context before that batch, the batch's four
 #             shared stages committed (they are staged before any group starts, while the batch
 #             before it runs or right before its own groups) and the other groups' progress
 #             rows committed for it, each group's that shared no connection with a failed one. Then the
-#             triggers are dropped, the network group and the custom_json_1 and users_1 shards
-#             apply the first half of the
+#             triggers are dropped, the network and votes groups and the custom_json_1 and
+#             users_1 shards apply the first half of the
 #             batch on their own, as a delivery of the batch cut short would have left them,
 #             and the server crash's reset of every
 #             UNLOGGED haf_stats_app table is emulated: the shared staging of the batch, and of
 #             the next range, staged ahead before any of its groups started, is gone, and the
 #             progress rows stay. The sync is resumed to STOP_BLOCK at parallelism 4: the other
-#             groups skip the batch, the network group and the shard stage and apply the rest of
-#             it (haf_stats_app.processor_group_from past the first block), and the next batch is
+#             groups skip the batch, the network and votes groups and the shards stage and apply
+#             the rest of it (haf_stats_app.processor_group_from past the first block), and the next batch is
 #             staged again. This leg stages with HAF_STATS_SPLIT_STAGING_SECONDS=0, each step of a
 #             staging level on a connection of its own, and before the resume a trigger fails the
 #             authored_ops_1 step (a part of authored_ops) of the batch after the failed one
@@ -309,6 +310,21 @@ fail_and_resume() {
         CREATE TRIGGER ci_fail_users_once BEFORE INSERT ON haf_stats_backend.active_users_daily
         FOR EACH ROW WHEN (NEW.account_id % cardinality(haf_stats_app.users_shards()) = 1)
         EXECUTE FUNCTION haf_stats_app.ci_fail_users_once();
+        CREATE SEQUENCE haf_stats_app.ci_fail_votes_once;
+        CREATE FUNCTION haf_stats_app.ci_fail_votes_once() RETURNS TRIGGER LANGUAGE plpgsql AS \$\$
+        DECLARE
+            _range TEXT := NULLIF(current_setting('haf_stats.batch_ops_range', TRUE), '');
+        BEGIN
+            IF split_part(_range, ':', 1)::INT <= $day_start AND split_part(_range, ':', 2)::INT >= $day_start THEN
+                IF nextval('haf_stats_app.ci_fail_votes_once') = 1 THEN
+                    RAISE EXCEPTION 'ci: injected votes group failure at blocks %', _range;
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        \$\$;
+        CREATE TRIGGER ci_fail_votes_once BEFORE INSERT ON haf_stats_backend.account_vote_daily
+        FOR EACH ROW EXECUTE FUNCTION haf_stats_app.ci_fail_votes_once();
     " >/dev/null || return 1
 
     if [ "$crash" != crash ]; then
@@ -329,7 +345,7 @@ fail_and_resume() {
     fi
     # A group dealt after a failed one on its connection does not run, which leaves it as its own
     # failure would: without a progress row for the batch, as the counts below require.
-    grep -q "ci: injected \(network group\|custom_json_1 shard\|users_1 shard\) failure" "$log" \
+    grep -q "ci: injected \(network group\|custom_json_1 shard\|users_1 shard\|votes group\) failure" "$log" \
         || { echo "FAIL: $name: the parallel sync stopped, but not on an injected failure:"; tail -40 "$log"; return 1; }
     state="$(q "$db" "
         SELECT s.last_processed_block
@@ -343,15 +359,16 @@ fail_and_resume() {
                || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name = 'users_1')
                || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress
                           WHERE group_name = ANY(haf_stats_app.users_shards()))
+               || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name = 'votes')
                || ' ' || hive.app_get_current_block_num('haf_stats')
                || ' ' || (SELECT COALESCE(MAX(last_block), 0) FROM haf_stats_app.processor_group_progress)
         FROM haf_stats_app.app_status AS s")" || return 1
-    read -r at rows continuing network shard shards users_shard users_shards context batch_end <<< "$state"
-    echo "$name, after the failure: app_status $at, context $context, $rows progress rows ($continuing for the batch $((at + 1))..$batch_end, $network for network, $shards for custom_json shards, $shard for custom_json_1, $users_shards for users shards, $users_shard for users_1)"
+    read -r at rows continuing network shard shards users_shard users_shards votes context batch_end <<< "$state"
+    echo "$name, after the failure: app_status $at, context $context, $rows progress rows ($continuing for the batch $((at + 1))..$batch_end, $network for network, $shards for custom_json shards, $shard for custom_json_1, $users_shards for users shards, $users_shard for users_1, $votes for votes)"
     [ "$at" -lt "$fail_block" ] && [ "$at" -gt 0 ] || { echo "FAIL: $name: stopped at block $at, not before $fail_block"; return 1; }
     [ "$context" = "$at" ] || { echo "FAIL: $name: the HAF context ($context) moved apart from app_status ($at)"; return 1; }
-    [ "$rows" -ge 1 ] && [ "$rows" = "$continuing" ] && [ "$network" = 0 ] && [ "$shard" = 0 ] && [ "$users_shard" = 0 ] \
-        || { echo "FAIL: $name: expected the other groups' progress rows for the failed batch, and none for network, custom_json_1 or users_1"; return 1; }
+    [ "$rows" -ge 1 ] && [ "$rows" = "$continuing" ] && [ "$network" = 0 ] && [ "$shard" = 0 ] && [ "$users_shard" = 0 ] && [ "$votes" = 0 ] \
+        || { echo "FAIL: $name: expected the other groups' progress rows for the failed batch, and none for network, custom_json_1, users_1 or votes"; return 1; }
     # The groups are dealt by the last batch's seconds, so which share a connection with a failed
     # one varies: the driver logs each failed connection's groups. Every other group, shards of
     # the failed groups' groups among them, must have committed the batch on its own.
@@ -374,13 +391,16 @@ fail_and_resume() {
              DROP TRIGGER ci_fail_shard_once ON haf_stats_backend.account_custom_json_daily;
              DROP FUNCTION haf_stats_app.ci_fail_shard_once(); DROP SEQUENCE haf_stats_app.ci_fail_shard_once;
              DROP TRIGGER ci_fail_users_once ON haf_stats_backend.active_users_daily;
-             DROP FUNCTION haf_stats_app.ci_fail_users_once(); DROP SEQUENCE haf_stats_app.ci_fail_users_once;" >/dev/null || return 1
+             DROP FUNCTION haf_stats_app.ci_fail_users_once(); DROP SEQUENCE haf_stats_app.ci_fail_users_once;
+             DROP TRIGGER ci_fail_votes_once ON haf_stats_backend.account_vote_daily;
+             DROP FUNCTION haf_stats_app.ci_fail_votes_once(); DROP SEQUENCE haf_stats_app.ci_fail_votes_once;" >/dev/null || return 1
     half=$(((at + 1 + batch_end) / 2))
     [ "$half" -lt "$batch_end" ] || { echo "FAIL: $name: the failed batch $((at + 1))..$batch_end is too short to apply in part"; return 1; }
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('network', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('custom_json_1', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('users_1', $((at + 1)), $half)" >/dev/null || return 1
-    echo "$name: the network group and the custom_json_1 and users_1 shards applied $((at + 1))..$half of the batch"
+    q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('votes', $((at + 1)), $half)" >/dev/null || return 1
+    echo "$name: the network and votes groups and the custom_json_1 and users_1 shards applied $((at + 1))..$half of the batch"
     if [ "$crash" = crash ]; then
         # What crash recovery does to UNLOGGED tables: each is reset to empty.
         q "$db" "SET ROLE haf_stats_owner; DO \$\$ BEGIN

@@ -872,6 +872,8 @@ VALUES
     (3001, 'author_reward_operation', 'incoming', 0, 300, 8000, 30)
 ON CONFLICT DO NOTHING;
 
+-- In the shape before #188: loading process_content_stats.sql moves the vote counts below (and
+-- post_engagement's) into account_vote_daily and post_engagement_votes, as on an upgraded node.
 CREATE TABLE IF NOT EXISTS haf_stats_backend.account_content_daily (
     account_id INT NOT NULL,
     day DATE NOT NULL,

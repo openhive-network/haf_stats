@@ -3651,18 +3651,28 @@ BEGIN
     RETURN QUERY
     -- FULL OUTER JOIN so a period with rewards but no tracked content (or vice
     -- versa) still appears. Each side is pre-aggregated to the period so the join
-    -- is 1:1 on period and cannot fan out rows.
+    -- is 1:1 on period and cannot fan out rows. The content side adds up the account's
+    -- content and vote rows (account_content_daily, account_vote_daily: one processor
+    -- writes each), so a period with only one of them appears too.
     WITH content AS (
         SELECT
-            DATE_TRUNC("granularity", acd.day) AS period,
-            SUM(acd.posts)            AS posts,
-            SUM(acd.comments)         AS comments,
-            SUM(acd.votes_cast)       AS votes_cast,
-            SUM(acd.votes_received)   AS votes_received,
-            SUM(acd.replies_received) AS replies_received
-        FROM haf_stats_backend.account_content_daily acd
-        WHERE acd.account_id = _account_id
-          AND acd.day BETWEEN _from AND _to
+            DATE_TRUNC("granularity", c.day) AS period,
+            SUM(c.posts)            AS posts,
+            SUM(c.comments)         AS comments,
+            SUM(c.votes_cast)       AS votes_cast,
+            SUM(c.votes_received)   AS votes_received,
+            SUM(c.replies_received) AS replies_received
+        FROM (
+            SELECT acd.day, acd.posts, acd.comments, 0 AS votes_cast, 0 AS votes_received, acd.replies_received
+            FROM haf_stats_backend.account_content_daily acd
+            WHERE acd.account_id = _account_id
+              AND acd.day BETWEEN _from AND _to
+            UNION ALL
+            SELECT avd.day, 0, 0, avd.votes_cast, avd.votes_received, 0
+            FROM haf_stats_backend.account_vote_daily avd
+            WHERE avd.account_id = _account_id
+              AND avd.day BETWEEN _from AND _to
+        ) c
         GROUP BY 1
     ),
     rewards AS (

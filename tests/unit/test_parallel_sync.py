@@ -644,7 +644,8 @@ def _dealt(out: str, first: int) -> list[list[str]]:
 
 def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds(capsys: pytest.CaptureFixture[str]) -> None:
     # The first batch has no seconds to go by: the fixed weights, custom_json and users the two
-    # longest, each with a connection of its own until content joins users. By the first batch's
+    # longest, each with a connection of its own until content joins users (and network them,
+    # once financial has joined custom_json). By the first batch's
     # seconds custom_json alone takes longer than every other group together, so it gets a
     # connection of its own.
     db = FakeDb(group_seconds={"financial": 0.5, "users": 1.25, "content": 0.75, "custom_json": 9.5, "network": 0.25})
@@ -653,7 +654,7 @@ def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds(capsys: pytes
     c.process(driver_conn(db), 10001, 20000)
 
     out = capsys.readouterr().out
-    assert _dealt(out, 1) == [["financial", "custom_json", "network"], ["users", "content"]]
+    assert _dealt(out, 1) == [["financial", "custom_json"], ["users", "content", "network"]]
     assert _dealt(out, 10001) == [["custom_json"], ["financial", "users", "content", "network"]]
 
 
@@ -683,37 +684,39 @@ def _shards_apart(shares: list[list[str]]) -> bool:
 
 
 # haf_stats_app.processor_groups() at about the groups' seconds past 55M on steem-20, the users
-# shards even now that users_ops counts the batch's operations.
+# shards even now that users_ops counts the batch's operations, and content's 3.75 s split
+# between votes and content (#188).
 PAST_55M_SECONDS: dict[str, float | None] = {
     "financial": 1.75, "users_ops": 0.25, "users_0": 1.25, "users_1": 1.25, "users_2": 1.25, "users_3": 1.25,
-    "content": 3.75, "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5, "custom_json_3": 1.5,
-    "network": 1.5}
+    "votes": 2.0, "content": 1.75, "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5,
+    "custom_json_3": 1.5, "network": 1.5}
 
 
 def test_the_first_batch_is_dealt_by_weight_not_call_order(capsys: pytest.CaptureFixture[str]) -> None:
-    # In call order, at five connections, financial, content and network shared one: 7 s. By the
-    # fixed weights content, the longest group, gets a connection of its own.
+    # In call order, at seven connections, financial, votes, content and network would not each
+    # lead a connection. By the fixed weights votes, the longest group, gets a connection of its
+    # own.
     db = FakeDb(groups=list(PAST_55M_SECONDS), group_seconds=PAST_55M_SECONDS)
-    coordinator(db, parallelism=5).process(driver_conn(db), 1, 10000)
+    coordinator(db, parallelism=7).process(driver_conn(db), 1, 10000)
 
     first = _dealt(capsys.readouterr().out, 1)
-    assert ["content"] in first
-    assert len(first) == 5 and _shards_apart(first), first
+    assert ["votes"] in first
+    assert len(first) == 7 and _shards_apart(first), first
 
 
 def test_shards_are_dealt_apart_before_load(capsys: pytest.CaptureFixture[str]) -> None:
     # Longest first by load alone, every shard would go beside financial or users_ops, away from
-    # content: two shards of a group on a connection while content's has none.
+    # votes: two shards of a group on a connection while votes' has none.
     db = FakeDb(groups=list(PAST_55M_SECONDS), group_seconds=PAST_55M_SECONDS)
-    c = coordinator(db, parallelism=5)
+    c = coordinator(db, parallelism=8)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
 
     second = _dealt(capsys.readouterr().out, 10001)
     assert sorted(g for share in second for g in share) == sorted(PAST_55M_SECONDS)
-    assert ["content"] in second
+    assert ["votes"] in second and ["content"] in second
     assert _shards_apart(second), second
-    assert max(sum(PAST_55M_SECONDS[g] or 0.0 for g in share) for share in second) == 4.5
+    assert max(sum(PAST_55M_SECONDS[g] or 0.0 for g in share) for share in second) == 2.75
 
     seconds: dict[str, float | None] = {"long": 10.0, **{f"{f}_{i}": 0.5 for f in ("users", "custom_json") for i in range(4)}}
     db = FakeDb(groups=list(seconds), group_seconds=seconds)

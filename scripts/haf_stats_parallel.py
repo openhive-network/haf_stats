@@ -653,12 +653,14 @@ def _results(futures: Sequence[Future[Any]]) -> list[Any]:
 _SHARD_SUFFIX = re.compile(r"_\d+$")
 
 # Seconds per 10k-block batch past 55M on steem-20 of each group (#186), all of a sharded group's
-# shards together, and of one this does not name.
+# shards together, and of one this does not name. votes and content are content's 3.7 s split as
+# CI's blocks 3M-5M split it (#188), not yet measured past 55M.
 _FIRST_BATCH_SECONDS: dict[str, float] = {
     "financial": 1.7,
     "users_ops": 0.3,
     "users": 5.0,
-    "content": 3.7,
+    "votes": 2.0,
+    "content": 1.8,
     "custom_json": 6.4,
     "network": 1.6,
 }

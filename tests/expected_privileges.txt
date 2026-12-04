@@ -14,6 +14,7 @@ function haf_stats_app.batch_op_types(_op_types integer[]) | owner=haf_stats_own
 function haf_stats_app.begin_parallel_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.block_range_for_dates(_from date, _to date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.community_start_block() | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
+function haf_stats_app.content_refresh_window(_first_block integer, _last_block integer, OUT first_day date, OUT last_day date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.content_source() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.continue_processing() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.create_context_if_not_exists() | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -65,9 +66,10 @@ function haf_stats_app.process_block_range(_first_block integer, _last_block int
 function haf_stats_app.process_blocks(IN _block_range hive.blocks_range) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_community_registry(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_content_cohorts(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.process_content_stats(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_content_stats(_first_block integer, _last_block integer, _votes boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_content_stats_range(_first_block integer, _last_block integer, _hivemind boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_content_volume(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_content_votes(_first_block integer, _last_block integer, _batch_first integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_custom_json(_first_block integer, _last_block integer, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_daily_retention(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_financial(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -81,6 +83,7 @@ function haf_stats_app.processor_groups() | owner=haf_stats_owner | secdef=false
 function haf_stats_app.prune_account_custom_json_daily_by_copy(_keep date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prune_active_users_daily(_keep date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prune_content_presence(_refresh_lo date, _batch_first date) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.prune_vote_presence(_refresh_lo date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.rc_avg_cost(_op_type_id smallint, _day date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.rc_cost_available() | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.rc_rate(_op_type_id smallint, _day date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
@@ -99,6 +102,7 @@ function haf_stats_app.refresh_network_content_periods(_lo date, _hi date) | own
 function haf_stats_app.refresh_network_vote_periods(_lo date, _hi date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.refresh_rc_op_stats() | owner=haf_admin | secdef=false | acl=haf_stats_owner:EXECUTE
 function haf_stats_app.refresh_top_accounts_alltime() | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE
+function haf_stats_app.refuse_content_reprocess(_processor text, _first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.rekey_active_users_daily(_keep date) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.report_deferred_refresh_timing(_step text, _dirty_from date, _as_of timestamp without time zone, _started timestamp with time zone) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.report_operation_counts(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -115,7 +119,7 @@ function haf_stats_app.run_daily_retention(_first_block integer, _last_block int
 function haf_stats_app.run_deferred_engagement_refresh() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.run_deferred_rollup_refreshes() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.run_deferred_rollup_refreshes_past_massive() | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.run_processor_group(_group text, _first_block integer, _last_block integer, _shared text[]) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.run_processor_group(_group text, _first_block integer, _last_block integer, _shared text[], _batch_first integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.scanned_op_type_ids() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.scanned_op_type_literals() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.select_content_source(_requested text, _allow_switch boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -199,6 +203,7 @@ table haf_stats_backend.account_financial_alltime | owner=haf_stats_owner | acl=
 table haf_stats_backend.account_financial_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.account_financial_monthly | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.account_txn_alltime | owner=haf_stats_owner | acl=haf_stats_user:SELECT
+table haf_stats_backend.account_vote_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.active_user_ops_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.active_users_account_monthly | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.active_users_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
@@ -211,6 +216,7 @@ table haf_stats_backend.community_role | owner=haf_stats_owner | acl=haf_stats_u
 table haf_stats_backend.custom_json_app_registry | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.engagement_period_counts | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.engagement_touched_days | owner=haf_stats_owner | acl=haf_stats_user:SELECT
+table haf_stats_backend.engagement_vote_touched_days | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.governance_concentration_snapshot | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.hp_distribution_snapshot | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.network_author_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
@@ -222,5 +228,6 @@ table haf_stats_backend.network_vote_daily | owner=haf_stats_owner | acl=haf_sta
 table haf_stats_backend.network_vote_period_counts | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.network_voter_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.post_engagement | owner=haf_stats_owner | acl=haf_stats_user:SELECT
+table haf_stats_backend.post_engagement_votes | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.rc_op_stats_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT
 table haf_stats_backend.witness_blocks_daily | owner=haf_stats_owner | acl=haf_stats_user:SELECT

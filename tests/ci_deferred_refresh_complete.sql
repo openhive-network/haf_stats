@@ -8,7 +8,7 @@
 -- deferred refresh wrote them for the steps after this one.
 --
 -- The deferred refresh also pruned the presence sets it was the last to need
--- (prune_content_presence, db/process_content_stats.sql): network_voter_daily keeps the oldest
+-- (prune_vote_presence, prune_content_presence, db/process_content_stats.sql): network_voter_daily keeps the oldest
 -- week or month the next batch's refresh can touch, network_author_daily that or the 181-day
 -- cohort window, whichever is older. That is checked first. A from-genesis rebuild can then
 -- restate unique voters/authors only for the periods those sets still cover in full, so the two
@@ -68,8 +68,9 @@ BEGIN
         RAISE EXCEPTION 'deferred_rollup_refreshes still holds % after the deferred refreshes ran',
             (SELECT string_agg(processor, ',' ORDER BY processor) FROM haf_stats_app.deferred_rollup_refreshes);
     END IF;
-    IF EXISTS (SELECT 1 FROM haf_stats_backend.engagement_touched_days) THEN
-        RAISE EXCEPTION 'engagement_touched_days was not drained';
+    IF EXISTS (SELECT 1 FROM haf_stats_backend.engagement_touched_days)
+       OR EXISTS (SELECT 1 FROM haf_stats_backend.engagement_vote_touched_days) THEN
+        RAISE EXCEPTION 'engagement_touched_days or engagement_vote_touched_days was not drained';
     END IF;
 END
 $cleared$;

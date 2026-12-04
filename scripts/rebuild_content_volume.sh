@@ -12,9 +12,8 @@
 # the create/edit dedup landed (#13), the account path counted raw comment ops (edits
 # included) as posts, and that table had no rebuild path, so affected deployments kept the
 # inflation permanently. This rebuild recomputes posts/comments/replies_received creates-
-# only in the same genesis registry replay. It ZEROES those three columns rather than
-# truncating account_content_daily, because votes_cast/votes_received come from a separate
-# vote scan this path does not reproduce and are already correct — they are preserved.
+# only in the same genesis registry replay. The vote counts (account_vote_daily) come from a
+# separate vote scan this path does not reproduce and are already correct — left alone.
 #
 # It is ALSO the only way to populate the community dimension (#47:
 # comment_registry.community + account_community_daily) on a deployment that synced before
@@ -23,8 +22,8 @@
 # classification that identifies creations only replays correctly from genesis.
 #
 # This calls haf_stats_app.process_content_volume — a narrow path that writes only the
-# content tables — NOT process_content_stats, whose shared scan also feeds votes/engagement
-# and would re-double those if re-run.
+# content tables — NOT process_content_stats, whose scan also feeds engagement (and, called
+# directly, the votes) and would re-double those if re-run.
 #
 # It replays from the deployment's recorded content source (README, "Content source"): the
 # comment_registry replay, or hivemind's creations. HAF_STATS_CONTENT_SOURCE=internal|hivemind
@@ -172,17 +171,16 @@ log "The haf_stats processor must remain stopped until this command finishes."
 # exact live-comment set the stopped processor had, so live processing resumes cleanly. On
 # the hivemind source the replay leaves it empty, as the processor does.
 #
-# account_content_daily is NOT truncated: votes_cast/votes_received come from a SEPARATE
-# vote scan that process_content_volume does not reproduce, and they are already correct.
-# Zero only the three content columns; the additive account upsert in process_content_volume
-# rebuilds them from 0, and the vote columns are preserved. The zeroing MUST run here, in
+# account_content_daily is zeroed, not truncated (the vote counts, from a SEPARATE vote scan
+# that process_content_volume does not reproduce, are in account_vote_daily and left alone):
+# the additive account upsert in process_content_volume rebuilds the three content columns
+# from 0, and the rows left all zero are deleted below. The zeroing MUST run here, in
 # the same clean-slate statement as the TRUNCATEs and unconditionally on every run: the
 # upsert is additive, so re-running after an interrupted rebuild would otherwise add correct
 # counts on top of a partial rebuild (the #42 double-count class). Re-zeroing every run makes
 # restart safe, exactly as re-TRUNCATE does for the network tables.
 #
-# account_community_daily (#47) IS truncated: unlike account_content_daily it has no
-# columns from another scan to preserve, and process_content_volume rebuilds it in full.
+# account_community_daily (#47) IS truncated: process_content_volume rebuilds it in full.
 # Its per-comment source of truth is comment_registry.community, which the TRUNCATE above
 # clears with the rest of the registry, so the two are re-derived together — this is also
 # the only way to backfill the community dimension onto an already-synced deployment,
@@ -230,24 +228,20 @@ psql_cmd -c "
 rebuild_started=0
 
 # Drop dead all-zero account rows the live processor never creates. Zeroing content columns
-# on a stale (author, day) whose content was all edits — with no votes and no received
-# replies — leaves a (0,0,0,0,0) row that a from-scratch install would never write; the
-# endpoint would surface it as a spurious all-zero period. Rows that still carry votes or
-# replies are kept.
+# on a stale (author, day) whose content was all edits — with no received replies — leaves a
+# (0,0,0) row that a from-scratch install would never write; the endpoint would surface it as
+# a spurious all-zero period. Rows that still carry replies are kept.
 #
 # The predicate names every metric column: if one is ever added to account_content_daily, add
 # it here too, or a row non-zero only in the new column would be wrongly deleted. The parity
 # guard (tests/parity/content_volume_rebuild_consistency.sql) asserts this DELETE removes zero
 # rows on real data, so an over-broad predicate fails CI. The full-table scan and the earlier
 # zeroing UPDATE are both negligible beside the rebuild's genesis-wide operation scans, and the
-# zeroing is HOT-eligible (no indexed column changes) — simpler and interruption-safe versus a
-# TRUNCATE + restore-votes dance, which would need a scratch table shared across separate psql
-# batch processes plus its own interruption cleanup.
+# zeroing is HOT-eligible (no indexed column changes).
 log "Removing dead all-zero account_content_daily rows..."
 psql_cmd -c "
     DELETE FROM haf_stats_backend.account_content_daily
-     WHERE posts = 0 AND comments = 0 AND replies_received = 0
-       AND votes_cast = 0 AND votes_received = 0;
+     WHERE posts = 0 AND comments = 0 AND replies_received = 0;
 "
 
 log "Content-volume + per-account content rebuild complete."

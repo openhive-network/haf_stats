@@ -156,11 +156,22 @@ BEGIN
         IF _timed THEN _t := haf_stats_app.report_deferred_refresh_timing('refresh_active_users_account_monthly', _from, _as_of, _t); END IF;
     END IF;
 
-    DELETE FROM haf_stats_app.deferred_rollup_refreshes WHERE processor = 'process_content_stats'
+    DELETE FROM haf_stats_app.deferred_rollup_refreshes WHERE processor = 'process_content_votes'
     RETURNING dirty_from INTO _from;
     IF FOUND THEN
         PERFORM haf_stats_app.refresh_network_vote_periods(_from, _as_of::DATE);
         IF _timed THEN _t := haf_stats_app.report_deferred_refresh_timing('refresh_network_vote_periods', _from, _as_of, _t); END IF;
+        -- The voter set's rows only this refresh still needed (prune_vote_presence), bounded as
+        -- prune_content_presence's are below.
+        PERFORM haf_stats_app.prune_vote_presence(
+            COALESCE(
+                (SELECT b.created_at::DATE FROM hafd.blocks AS b WHERE b.num = GREATEST((_last_block / 1200) * 1200, 1)),
+                _as_of::DATE - 1));
+    END IF;
+
+    DELETE FROM haf_stats_app.deferred_rollup_refreshes WHERE processor = 'process_content_stats'
+    RETURNING dirty_from INTO _from;
+    IF FOUND THEN
         PERFORM haf_stats_app.refresh_network_content_periods(_from, _as_of::DATE);
         IF _timed THEN _t := haf_stats_app.report_deferred_refresh_timing('refresh_network_content_periods', _from, _as_of, _t); END IF;
         IF haf_stats_app.content_source() = 'hivemind' THEN
@@ -171,7 +182,7 @@ BEGIN
             PERFORM haf_stats_app.refresh_engagement_touched();
             IF _timed THEN _t := haf_stats_app.report_deferred_refresh_timing('refresh_engagement_touched', _from, _as_of, _t); END IF;
         END IF;
-        -- The presence-set rows only these refreshes still needed (prune_content_presence,
+        -- The author set's rows only these refreshes still needed (prune_content_presence,
         -- db/process_content_stats.sql), bounded by the next batch: its refresh starts at
         -- the 1200-block bucket holding the last processed block, and it starts after _as_of.
         PERFORM haf_stats_app.prune_content_presence(

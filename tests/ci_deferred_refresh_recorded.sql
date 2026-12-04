@@ -20,21 +20,21 @@ BEGIN
     SELECT string_agg(d.processor, ',' ORDER BY d.processor) INTO _recorded
     FROM haf_stats_app.deferred_rollup_refreshes AS d;
     IF _recorded IS DISTINCT FROM
-       'process_account_cohorts,process_active_users,process_content_cohorts,process_content_stats,process_financial' THEN
-        RAISE EXCEPTION 'deferred_rollup_refreshes records %, not the five processors whose refreshes massive sync defers', _recorded;
+       'process_account_cohorts,process_active_users,process_content_cohorts,process_content_stats,process_content_votes,process_financial' THEN
+        RAISE EXCEPTION 'deferred_rollup_refreshes records %, not the six processors whose refreshes massive sync defers', _recorded;
     END IF;
 
     -- The first massive batch starts at block 1, so every day-keyed refresh is dirty from
     -- the chain's first day; a later day would leave the days before it unrefreshed.
-    -- process_content_stats and process_active_users are the exceptions: once a month of chain
-    -- time they restate the periods that can no longer change and move their record up, so the
-    -- content presence sets and the per-account daily rows can be pruned during the sync
-    -- (prune_content_presence, db/process_content_stats.sql; prune_active_users_daily,
-    -- db/daily_retention.sql).
+    -- process_content_stats, process_content_votes and process_active_users are the exceptions:
+    -- once a month of chain time they restate the periods that can no longer change and move
+    -- their record up, so the content presence sets and the per-account daily rows can be pruned
+    -- during the sync (prune_content_presence, prune_vote_presence, db/process_content_stats.sql;
+    -- prune_active_users_daily, db/daily_retention.sql).
     IF EXISTS (
         SELECT 1 FROM haf_stats_app.deferred_rollup_refreshes AS d
         WHERE d.processor NOT IN ('process_account_cohorts', 'process_content_cohorts', 'process_content_stats',
-                                  'process_active_users')
+                                  'process_content_votes', 'process_active_users')
           AND d.dirty_from <> _first_day
     ) THEN
         RAISE EXCEPTION 'a day-keyed deferred refresh is dirty from a day after block 1''s (%)', _first_day;
@@ -43,6 +43,13 @@ BEGIN
     WHERE d.processor = 'process_content_stats';
     IF _content_from = _first_day THEN
         RAISE EXCEPTION 'process_content_stats'' deferred refresh is still dirty from block 1''s day (%): it never restated a finished month, so its presence sets kept the whole sync', _first_day;
+    END IF;
+    -- The two records move up on the same batches, from the same day.
+    IF (SELECT d.dirty_from FROM haf_stats_app.deferred_rollup_refreshes AS d
+        WHERE d.processor = 'process_content_votes') IS DISTINCT FROM _content_from THEN
+        RAISE EXCEPTION 'process_content_votes'' deferred refresh is dirty from %, process_content_stats'' from %',
+            (SELECT d.dirty_from FROM haf_stats_app.deferred_rollup_refreshes AS d
+             WHERE d.processor = 'process_content_votes'), _content_from;
     END IF;
     -- Restated: every day before the record, and nothing from it on.
     FOREACH _rollup IN ARRAY ARRAY['haf_stats_backend.network_vote_period_counts',

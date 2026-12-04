@@ -3,8 +3,8 @@
 -- Without this, CI ran one guarded statement out of 14: comment_registry.community's
 -- ADD COLUMN, which every fresh install needs because its CREATE TABLE lacks the column. The other
 -- 13 met tables that already had what they add, or lacked what they drop, so a typo in one -- or a
--- catalog test that is wrongly always-FALSE -- shipped green. This undoes all 18 (#44 added three, #120 two,
--- #124 one, #166 one); install-again has to redo them, and tests/ci_install_verify.sql asserts that each
+-- catalog test that is wrongly always-FALSE -- shipped green. This undoes all 21 (#44 added three, #120 two,
+-- #124 one, #166 one, #188 three); install-again has to redo them, and tests/ci_install_verify.sql asserts that each
 -- one landed.
 --
 --  14 dropped columns   active_users_daily.ops, comment_registry.community,
@@ -28,6 +28,11 @@
 --                       The follow row's day is before the retention window of the installs
 --                       after seed-repair (db/daily_retention.sql, #124), so install-again also
 --                       moves it to account_custom_json_monthly.
+--   3 re-added columns  account_content_daily.votes_cast/votes_received and
+--                       post_engagement.vote_count, as before #188, with a vote-only account-day,
+--                       an account-day with content and votes and a voted post: install-again
+--                       must move the counts to account_vote_daily / post_engagement_votes,
+--                       delete the vote-only row and drop the columns.
 --   1 re-created table  active_users_daily keyed (day, op_class, account_id) with
 --                       idx_aud_opclass_day, as before #124, holding a row from before the
 --                       retention window and one inside it: install-again must re-key it on
@@ -109,6 +114,15 @@ ALTER TABLE haf_stats_backend.author_cohort_retention
 DROP COLUMN eligible_at_30d,
 DROP COLUMN eligible_at_90d,
 DROP COLUMN eligible_at_180d;
+ALTER TABLE haf_stats_backend.account_content_daily
+ADD COLUMN votes_cast INT NOT NULL DEFAULT 0,
+ADD COLUMN votes_received INT NOT NULL DEFAULT 0;
+ALTER TABLE haf_stats_backend.post_engagement
+ADD COLUMN vote_count INT NOT NULL DEFAULT 0;
+INSERT INTO haf_stats_backend.account_content_daily (account_id, day, posts, votes_cast, votes_received)
+VALUES (900904, '2016-03-24', 0, 2, 1), (900905, '2016-03-24', 1, 4, 0);
+INSERT INTO haf_stats_backend.post_engagement (author_id, permlink, post_day, vote_count, reply_count)
+VALUES (900905, 'break-schema', '2016-03-24', 3, 1);
 
 SET ROLE haf_stats_owner;
 DROP TABLE haf_stats_backend.account_financial_daily;
@@ -152,7 +166,10 @@ BEGIN
         ('haf_stats_backend.account_cohort_retention', 'eligible_at_90d', FALSE),
         ('haf_stats_backend.author_cohort_retention', 'eligible_at_30d', FALSE),
         ('haf_stats_backend.author_cohort_retention', 'eligible_at_90d', FALSE),
-        ('haf_stats_backend.author_cohort_retention', 'eligible_at_180d', FALSE)
+        ('haf_stats_backend.author_cohort_retention', 'eligible_at_180d', FALSE),
+        ('haf_stats_backend.account_content_daily', 'votes_cast', TRUE),
+        ('haf_stats_backend.account_content_daily', 'votes_received', TRUE),
+        ('haf_stats_backend.post_engagement', 'vote_count', TRUE)
     ) AS t (rel, col, present)
     WHERE EXISTS (
         SELECT 1 FROM pg_attribute AS a
@@ -197,6 +214,6 @@ BEGIN
         RAISE EXCEPTION 'break-schema: haf_stats_user has no direct hive_applications_owner_group edge, so that arm of the revoke goes untested';
     END IF;
 
-    RAISE NOTICE 'break-schema: all 17 guarded upgrades have work to do again (13 columns dropped, rc_estimated back, account_financial_daily in its TEXT shape with one row, both custom_json rollups keyed on json_id TEXT with one row each), and active_users_daily is on its pre-#124 key';
+    RAISE NOTICE 'break-schema: all 21 guarded upgrades have work to do again (13 columns dropped, rc_estimated and the three vote count columns back, account_financial_daily in its TEXT shape with one row, both custom_json rollups keyed on json_id TEXT with one row each), and active_users_daily is on its pre-#124 key';
 END;
 $check$;
