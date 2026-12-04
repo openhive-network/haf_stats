@@ -731,10 +731,13 @@ $$;
 -- (shared_batch_ops_parts()): part k fills the k-th of as many consecutive block sub-ranges into
 -- the slot's one ops table, each part a step of its own, so in the dense blocks the parts run at
 -- once on connections of their own rather than one after another on one (#171). Each part marks
--- itself (stage 'ops_<k>') with its rows, and the part that commits last -- the one that finds
--- every other part's row once it holds the ops-finish lock, which every part takes before its
--- commit -- analyzes the table and marks the ops stage complete (stage 'ops'), so no reader sees
--- the table before every part's rows are in it. authored_ops and exact_rc are loaded in parts
+-- itself (stage 'ops_<k>') with its rows. The ops stage's index step then indexes and analyzes the
+-- table and marks the ops stage complete (stage 'ops'), so no group sees the table before every
+-- part's rows are in it: there is one, ops_index_<k>, in the level after the ops parts, so in
+-- chain k beside the reader parts k, and the one that finds every ops part's row once it holds the
+-- ops-finish lock does the work; the others find a part missing, or the stage complete, and do
+-- nothing. In chain k it runs once ops part k is in, so the chain of the ops part that commits
+-- last finds every part's row (#189). authored_ops and exact_rc are loaded in parts
 -- too, along the same block sub-ranges (shared_batch_parted_stages()): even after #171 the level
 -- after the ops parts took 4.2-6.0 s in the dense blocks, against 2.9-5.5 s for the slowest group
 -- (#172). Part k of each reads only part k's sub-range of the ops table, and the exact_rc part
@@ -743,16 +746,19 @@ $$;
 -- ops part k's marker is in (shared_batch_stage_chains()), so the parts of a split staging run
 -- as chains rather than level by level, and a staging takes about its slowest chain, not its
 -- slowest ops part plus its slowest part after it (#177). Each load is analyzed, as the temp
--- tables are: TRUNCATE resets the planner's row count. A part that starts before the last ops
--- part has committed plans with the ops table's column statistics of the slot's previous range,
--- which TRUNCATE leaves in place.
+-- tables are: TRUNCATE resets the planner's row count. A reader part that starts before the ops
+-- stage's index step has analyzed the table plans with the ops table's column statistics of the
+-- slot's previous range, which TRUNCATE leaves in place.
 --
 -- The ops table is loaded without its (op_type_id, op_id) index, as the temp table is
--- (prepare_batch_ops): the slot step drops it, and the ops stage's last part builds it once every
+-- (prepare_batch_ops): the slot step drops it, and the ops stage's index step builds it once every
 -- part's rows are in, before its ANALYZE (#180). CREATE INDEX takes a SHARE lock, which waits for
 -- no reader part: they only read the table. The parts after the ops parts read their sub-range
 -- without it: each scans the table with its op id range as a filter, so it reads the pages of
--- every ops part loaded so far, not only its own. fill_batch_authored_ops and fill_batch_exact_rc
+-- every ops part loaded so far, not only its own. So the index and the ANALYZE, which only the
+-- groups need, run beside the last chain's reader parts rather than before them: at 3.6M they
+-- took as long as one ops part's load, and in its own ops part they held back that chain, the
+-- one the staging waits for (#189). fill_batch_authored_ops and fill_batch_exact_rc
 -- scan every non-virtual op of the sub-range either way; only the custom_json ops' part could
 -- probe the index for its one type, and it sorts what it scans for its merge join with the shares
 -- instead. The processor groups read the table only once the ops stage is complete, so always
@@ -1167,9 +1173,10 @@ DROP FUNCTION IF EXISTS haf_stats_app.view_haf_staged_ops;
 -- slow, a level's own round trip cost more than running its steps at once saved. Once a batch's
 -- staging takes seconds (the dense blocks from about 57M on), it runs the slot level, then the
 -- steps of the later levels as the chains of shared_batch_stage_chains(). The slot step claims
--- and empties a slot, the ops_<k> steps load the ops stage's parts into it, the authored_ops_<k>
--- steps authored_ops', and the exact_rc_<k> steps exact_rc's, then custom_json_ops', which join
--- the shares to the custom_json ops.
+-- and empties a slot, the ops_<k> steps load the ops stage's parts into it, one of the
+-- ops_index_<k> steps indexes and analyzes it and marks the ops stage complete, the
+-- authored_ops_<k> steps load authored_ops', and the exact_rc_<k> steps exact_rc's, then
+-- custom_json_ops', which join the shares to the custom_json ops.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_stage_levels;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_stage_levels()
 RETURNS JSONB
@@ -1179,19 +1186,21 @@ AS $$
     SELECT jsonb_build_array(
         '["slot"]'::JSONB,
         (SELECT jsonb_agg('ops_' || k ORDER BY k) FROM generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k),
-        (SELECT jsonb_agg(s.stage || '_' || k ORDER BY s.n, k)
-         FROM unnest(haf_stats_app.shared_batch_parted_stages()) WITH ORDINALITY AS s (stage, n)
-         CROSS JOIN generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k
-         WHERE s.stage <> 'ops')
+        (SELECT jsonb_agg('ops_index_' || k ORDER BY k) FROM generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k)
+        || (SELECT jsonb_agg(s.stage || '_' || k ORDER BY s.n, k)
+            FROM unnest(haf_stats_app.shared_batch_parted_stages()) WITH ORDINALITY AS s (stage, n)
+            CROSS JOIN generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k
+            WHERE s.stage <> 'ops')
     );
 $$;
 
--- The steps after the slot level in chains, one per part: chain k is ops part k, then part k of
--- each stage that reads the ops stage, at once. Each of those reads only ops part k's sub-range
--- (stage_shared_batch), so a chain needs only the slot level and its own ops part before it, and
--- the chains of a split staging run at once, each a round trip per level on connections of their
--- own. Together they hold the steps of every level of shared_batch_stage_levels() after the
--- first.
+-- The steps after the slot level in chains, one per part: chain k is ops part k, then the ops
+-- stage's index step k and part k of each stage that reads the ops stage, at once. Each of those
+-- parts reads only ops part k's sub-range (stage_shared_batch), so a chain needs only the slot
+-- level and its own ops part before it, and the chains of a split staging run at once, each a
+-- round trip per level on connections of their own. The index step k does its work only once
+-- every ops part is in, so in the chain whose ops part commits last. Together they hold the steps
+-- of every level of shared_batch_stage_levels() after the first.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_stage_chains;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_stage_chains()
 RETURNS JSONB
@@ -1201,9 +1210,10 @@ AS $$
     SELECT jsonb_agg(
         jsonb_build_array(
             jsonb_build_array('ops_' || k),
-            (SELECT jsonb_agg(s.stage || '_' || k ORDER BY s.n)
-             FROM unnest(haf_stats_app.shared_batch_parted_stages()) WITH ORDINALITY AS s (stage, n)
-             WHERE s.stage <> 'ops')
+            jsonb_build_array('ops_index_' || k)
+            || (SELECT jsonb_agg(s.stage || '_' || k ORDER BY s.n)
+                FROM unnest(haf_stats_app.shared_batch_parted_stages()) WITH ORDINALITY AS s (stage, n)
+                WHERE s.stage <> 'ops')
         ) ORDER BY k)
     FROM generate_series(0, haf_stats_app.shared_batch_ops_parts() - 1) AS k;
 $$;
@@ -1337,7 +1347,8 @@ $$;
 -- rows commit only with its marker row, and the step runs only while that marker is missing. The
 -- steps after slot may run at once, each in its own session: the parts of a stage fill disjoint
 -- block sub-ranges of the slot's table for it, and the parts of the level after the ops parts
--- read only their own sub-range of the ops table, so each needs only its own ops part.
+-- read only their own sub-range of the ops table, so each needs only its own ops part. An
+-- ops_index_<k> step completes the ops stage once every ops part is in, and does nothing before.
 DROP FUNCTION IF EXISTS haf_stats_app.stage_shared_batch;
 CREATE OR REPLACE FUNCTION haf_stats_app.stage_shared_batch(
     _step TEXT,
@@ -1353,9 +1364,10 @@ DECLARE
     _t TIMESTAMPTZ;
     _parts INT := haf_stats_app.shared_batch_ops_parts();
     _blocks INT := _last_block - _first_block + 1;
-    -- The stage the step loads a part of, and which part; NULL for the slot step. Only the exact
-    -- part names are parts: another spelling of a part's number would mark a part twice and the
-    -- stage complete before every part is in.
+    -- The stage the step loads a part of, and which part -- or 'ops_index' and its k for the ops
+    -- stage's index step k; NULL for the slot step. Only the exact part names are parts: another
+    -- spelling of a part's number would mark a part twice and the stage complete before every part
+    -- is in.
     _stage TEXT;
     _part INT;
     _part_from INT;
@@ -1369,7 +1381,7 @@ DECLARE
     _haf_stage REGCLASS;
 BEGIN
     SELECT s.stage, k INTO _stage, _part
-    FROM unnest(haf_stats_app.shared_batch_parted_stages()) AS s (stage)
+    FROM unnest('ops_index'::TEXT || haf_stats_app.shared_batch_parted_stages()) AS s (stage)
     CROSS JOIN generate_series(0, _parts - 1) AS k
     WHERE s.stage || '_' || k = _step;
     IF _stage IS NULL AND _step <> 'slot' THEN
@@ -1413,13 +1425,44 @@ BEGIN
         EXECUTE format('TRUNCATE haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I',
                        'shared_batch_ops_' || _slot, 'shared_batch_authored_ops_' || _slot,
                        'shared_batch_exact_rc_' || _slot, 'shared_batch_custom_json_ops_' || _slot);
-        -- The ops parts load without it; the ops stage's last part builds it.
+        -- The ops parts load without it; the ops stage's index step builds it.
         EXECUTE format('DROP INDEX IF EXISTS haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx');
         -- Once for the batch, for its every step ("Shared batch staging").
         _source := CASE WHEN haf_stats_app.attach_haf_operation_stage(_first_block, _last_block) IS NULL
                         THEN 'own' ELSE 'haf_stage' END;
         INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, ops_source)
         VALUES (_slot, 'slot', _first_block, _last_block, _source);
+        RETURN;
+    END IF;
+
+    IF _stage = 'ops_index' THEN
+        -- The ops-finish lock, held to the commit: of the index steps that find every ops part in,
+        -- the second finds the stage complete.
+        PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.shared_batch_marker'), hashtext('ops'));
+        _part_steps := ARRAY(SELECT 'ops_' || k FROM generate_series(0, _parts - 1) AS k);
+        IF EXISTS (
+            SELECT FROM haf_stats_app.shared_batch_marker AS m
+            WHERE m.slot = _slot AND m.stage = 'ops'
+              AND m.first_block = _first_block AND m.last_block = _last_block
+        ) OR (SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
+              WHERE m.slot = _slot AND m.stage = ANY(_part_steps)
+                AND m.first_block = _first_block AND m.last_block = _last_block
+             ) < _parts THEN
+            RETURN;
+        END IF;
+        -- Every part's are the same: the slot step's ops_source and batch_op_types.
+        SELECT m.op_types, m.ops_source INTO _types, _source
+        FROM haf_stats_app.shared_batch_marker AS m
+        WHERE m.slot = _slot AND m.stage = 'ops_0'
+          AND m.first_block = _first_block AND m.last_block = _last_block;
+        -- Built once every part's rows are in, as on the temp table; every part has committed, so
+        -- its SHARE lock waits for none of them, and the reader parts only read the table.
+        EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON haf_stats_app.%I (op_type_id, op_id)',
+                       'shared_batch_ops_' || _slot || '_type_idx', 'shared_batch_ops_' || _slot);
+        -- Not body_value, as on the temp table, nor signers, which no plan filters on.
+        EXECUTE format('ANALYZE haf_stats_app.%I (op_id, block_num, trx_in_block, op_type_id, op_time, day, op_bytes)', 'shared_batch_ops_' || _slot);
+        INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, op_types, ops_source)
+        VALUES (_slot, 'ops', _first_block, _last_block, _types, _source);
         RETURN;
     END IF;
 
@@ -1487,33 +1530,27 @@ BEGIN
     INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, op_types, ops_source)
     VALUES (_slot, _step, _first_block, _last_block, CASE WHEN _stage = 'ops' THEN _types END,
             CASE WHEN _stage = 'ops' THEN _source END);
-    -- Held to the commit, so the last part to take it sees every other part's row.
-    PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.shared_batch_marker'), hashtext(_stage));
-    _part_steps := ARRAY(SELECT _stage || '_' || k FROM generate_series(0, _parts - 1) AS k);
-    IF (SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
-        WHERE m.slot = _slot AND m.stage = ANY(_part_steps)
-          AND m.first_block = _first_block AND m.last_block = _last_block
-       ) = _parts THEN
-        CASE _stage
-        WHEN 'ops' THEN
-            -- Built once every part's rows are in, as on the temp table; every other part has
-            -- committed, so its SHARE lock waits for none of them.
-            EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON haf_stats_app.%I (op_type_id, op_id)',
-                           'shared_batch_ops_' || _slot || '_type_idx', 'shared_batch_ops_' || _slot);
-            -- Not body_value, as on the temp table, nor signers, which no plan filters on.
-            EXECUTE format('ANALYZE haf_stats_app.%I (op_id, block_num, trx_in_block, op_type_id, op_time, day, op_bytes)', 'shared_batch_ops_' || _slot);
-            INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, op_types, ops_source)
-            VALUES (_slot, 'ops', _first_block, _last_block, _types, _source);
-        WHEN 'authored_ops' THEN
-            EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
-            INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
-            VALUES (_slot, 'authored_ops', _first_block, _last_block);
-        WHEN 'exact_rc' THEN
-            EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
-            EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_custom_json_ops_' || _slot);
-            INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
-            VALUES (_slot, 'exact_rc', _first_block, _last_block), (_slot, 'custom_json_ops', _first_block, _last_block);
-        END CASE;
+    -- The ops stage is completed by its index step, each other stage by its last part.
+    IF _stage <> 'ops' THEN
+        -- Held to the commit, so the last part to take it sees every other part's row.
+        PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.shared_batch_marker'), hashtext(_stage));
+        _part_steps := ARRAY(SELECT _stage || '_' || k FROM generate_series(0, _parts - 1) AS k);
+        IF (SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
+            WHERE m.slot = _slot AND m.stage = ANY(_part_steps)
+              AND m.first_block = _first_block AND m.last_block = _last_block
+           ) = _parts THEN
+            CASE _stage
+            WHEN 'authored_ops' THEN
+                EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
+                INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
+                VALUES (_slot, 'authored_ops', _first_block, _last_block);
+            WHEN 'exact_rc' THEN
+                EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
+                EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_custom_json_ops_' || _slot);
+                INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
+                VALUES (_slot, 'exact_rc', _first_block, _last_block), (_slot, 'custom_json_ops', _first_block, _last_block);
+            END CASE;
+        END IF;
     END IF;
     IF _timed THEN
         CASE _stage

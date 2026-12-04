@@ -43,14 +43,15 @@ SCRIPT = ROOT / "scripts" / "haf_stats_parallel.py"
 PROCESS_BLOCKS = ROOT / "scripts" / "process_blocks.sh"
 
 GROUPS = ["financial", "users", "content", "custom_json", "network"]
-# haf_stats_app.shared_batch_stage_levels(): the slot, the ops stage's parts, then the parts of the
-# stages that read it.
+# haf_stats_app.shared_batch_stage_levels(): the slot, the ops stage's parts, then the ops stage's
+# index steps and the parts of the stages that read it.
 OPS_PARTS = [f"ops_{k}" for k in range(4)]
-READER_PARTS = [f"{stage}_{k}" for stage in ("authored_ops", "exact_rc") for k in range(4)]
+READER_PARTS = [f"{stage}_{k}" for stage in ("ops_index", "authored_ops", "exact_rc") for k in range(4)]
 STAGE_LEVELS = [["slot"], OPS_PARTS, READER_PARTS]
 STAGE_STEPS = [step for level in STAGE_LEVELS for step in level]
-# haf_stats_app.shared_batch_stage_chains(): ops part k, then the parts k of the stages that read it.
-STAGE_CHAINS = [[[f"ops_{k}"], [f"authored_ops_{k}", f"exact_rc_{k}"]] for k in range(4)]
+# haf_stats_app.shared_batch_stage_chains(): ops part k, then index step k and the parts k of the
+# stages that read it.
+STAGE_CHAINS = [[[f"ops_{k}"], [f"ops_index_{k}", f"authored_ops_{k}", f"exact_rc_{k}"]] for k in range(4)]
 
 
 def _load() -> ModuleType:
@@ -581,9 +582,9 @@ def test_a_failed_ops_part_stops_its_chain_and_the_other_chains_complete() -> No
     with pytest.raises(FakeDbError, match="injected failure in staging step ops_2"):
         c.process(driver_conn(db), 101, 10100)
 
-    chain = {"ops_2", "authored_ops_2", "exact_rc_2"}
+    chain = {"ops_2", "ops_index_2", "authored_ops_2", "exact_rc_2"}
     assert sorted(step for step, *_ in db.staged) == sorted(s for s in STAGE_STEPS if s not in chain)
-    assert not any(e.startswith(("stage authored_ops_2 ", "stage exact_rc_2 ")) for _, e in db.log)
+    assert not any(e.startswith(("stage ops_index_2 ", "stage authored_ops_2 ", "stage exact_rc_2 ")) for _, e in db.log)
     assert not any(e.startswith(("group ", "finish")) for _, e in db.log)
 
     c.process(driver_conn(db), 101, 10100)

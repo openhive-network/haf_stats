@@ -48,7 +48,9 @@ connections at once -- with fewer connections than groups, a connection runs its
 another, and the slowest shard understates the step's wall time. A batch whose phase line has more
 than one staging round trip ("stage_level_seconds") had its staging split: after the slot, the
 staging's chains ran at once, chain k a round trip for ops part k and then one for the parts k of
-authored_ops and exact_rc, each part on a connection of its own. The ops parts started together;
+authored_ops and exact_rc, each part on a connection of its own, beside the ops stage's index step
+k. The index steps, one of which indexes and analyzes the ops table (#189), are timed by no step:
+"prepare_batch_ops" is the ops parts' load alone. The ops parts started together;
 a reader part started once its own chain's ops part was in, so the parts of authored_ops or
 exact_rc overlap without starting at once, and their slowest part leaves out how much later
 than the others it may have started. Such a line's "stage_level_seconds" holds the

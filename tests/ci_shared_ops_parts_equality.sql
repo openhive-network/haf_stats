@@ -3,11 +3,12 @@
 -- (prepare_batch_ops): over blocks 6630-6636, which the parts split unevenly (1, 2, 2 and 2
 -- blocks), every staged row must be the same, as a multiset, but for the bodies the shared stage
 -- does not keep: the custom_json ops', but for the community one's. Each non-virtual op whose body
--- is not kept, and no other, has its signers. The ops stage is complete only once every part is in, whatever
--- order the parts run in, and its table has no index until then and is indexed and analyzed then;
--- and a part run again stages nothing twice. A step named like a part but not one of them is
--- refused. (tests/ci_shared_ops_parts_connections.sql
--- runs the parts on connections of their own.)
+-- is not kept, and no other, has its signers. No part completes the ops stage, whatever order the
+-- parts run in: an index step (ops_index_<k>, #189) run before every part is in does nothing, and
+-- the first one run after indexes and analyzes the table and marks the stage complete, the others
+-- then nothing; the table has no index until then. A part run again stages nothing twice. A step
+-- named like a part or an index step but not one of them is refused.
+-- (tests/ci_shared_ops_parts_connections.sql runs the parts on connections of their own.)
 --
 -- The authored_ops, exact_rc and custom_json_ops stages, loaded in parts along the same block
 -- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172) from the parted ops table, against
@@ -21,8 +22,9 @@
 --                multi-op transactions, custom_json ops with an id, signers with accounts);
 --   EMPTY PARTS  its blocks 6502-6503, fewer blocks than parts: parts 0 and 2 load nothing;
 --   CHAINED      6630-6635 staged as the chains of shared_batch_stage_chains() (#177), the last
---                chain first: ops part k, then authored_ops' and exact_rc's part k, each before
---                the ops parts of the chains after it, so the ops stage is not complete yet.
+--                chain first: ops part k, then the ops stage's index step k and authored_ops' and
+--                exact_rc's part k, each before the ops parts of the chains after it, so the ops
+--                stage is not complete until the first chain's index step.
 --
 -- One transaction, rolled back.
 \set ON_ERROR_STOP on
@@ -108,25 +110,27 @@ DECLARE
 BEGIN
     IF _levels->0 <> '["slot"]'::JSONB
        OR _levels->1 <> (SELECT jsonb_agg('ops_' || k ORDER BY k) FROM generate_series(0, _parts - 1) AS k)
-       OR _levels->2 <> (SELECT jsonb_agg(s || '_' || k ORDER BY s, k)
-                         FROM unnest(ARRAY['authored_ops', 'exact_rc']) AS s
-                         CROSS JOIN generate_series(0, _parts - 1) AS k)
+       OR _levels->2 <> ((SELECT jsonb_agg('ops_index_' || k ORDER BY k) FROM generate_series(0, _parts - 1) AS k)
+                         || (SELECT jsonb_agg(s || '_' || k ORDER BY s, k)
+                             FROM unnest(ARRAY['authored_ops', 'exact_rc']) AS s
+                             CROSS JOIN generate_series(0, _parts - 1) AS k))
        OR jsonb_array_length(_levels) <> 3 THEN
-        RAISE EXCEPTION 'FAIL: the staging levels % are not the slot step, the % ops parts, then the parts of authored_ops and exact_rc', _levels, _parts;
+        RAISE EXCEPTION 'FAIL: the staging levels % are not the slot step, the % ops parts, then the ops stage''s index steps and the parts of authored_ops and exact_rc', _levels, _parts;
     END IF;
     IF haf_stats_app.shared_batch_stage_chains() <> (
         SELECT jsonb_agg(jsonb_build_array(jsonb_build_array('ops_' || k),
-                                           jsonb_build_array('authored_ops_' || k, 'exact_rc_' || k)) ORDER BY k)
+                                           jsonb_build_array('ops_index_' || k, 'authored_ops_' || k, 'exact_rc_' || k)) ORDER BY k)
         FROM generate_series(0, _parts - 1) AS k
     ) THEN
-        RAISE EXCEPTION 'FAIL: the staging chains % are not ops part k, then authored_ops'' and exact_rc''s part k, for each of the % parts',
+        RAISE EXCEPTION 'FAIL: the staging chains % are not ops part k, then the ops stage''s index step k and authored_ops'' and exact_rc''s part k, for each of the % parts',
             haf_stats_app.shared_batch_stage_chains(), _parts;
     END IF;
 
     -- Only the exact part names are parts: another spelling of a part's number would mark a part
     -- twice and the ops stage complete before every part is in.
     FOREACH _step IN ARRAY ARRAY['ops_01', 'ops_' || _parts, 'ops_-1', 'ops', 'ops_1 ', 'authored_ops', 'exact_rc',
-                                 'custom_json_ops', 'custom_json_ops_0', 'authored_ops_' || _parts, 'exact_rc_01'] LOOP
+                                 'custom_json_ops', 'custom_json_ops_0', 'authored_ops_' || _parts, 'exact_rc_01',
+                                 'ops_index', 'ops_index_' || _parts, 'ops_index_01', 'index_0'] LOOP
         BEGIN
             PERFORM haf_stats_app.stage_shared_batch(_step, 6630, 6636);
             RAISE EXCEPTION 'FAIL: the staging step % was accepted', _step;
@@ -144,9 +148,11 @@ BEGIN
         RAISE EXCEPTION 'FAIL: the slot step claimed no slot for 6630-6636';
     END IF;
 
-    -- The last part first, the first part last.
+    -- The last part first, the first part last; before each, its index step, which finds a part
+    -- missing.
     SELECT array_agg(k ORDER BY k DESC) INTO _order FROM generate_series(0, _parts - 1) AS k;
     FOREACH _part IN ARRAY _order LOOP
+        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6636);
         IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops') THEN
             RAISE EXCEPTION 'FAIL: the ops stage was marked complete before part % was staged', _part;
         END IF;
@@ -156,6 +162,19 @@ BEGIN
         END IF;
         PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, 6630, 6636);
     END LOOP;
+    -- Every part is in, and no part completes the stage: its index steps do, once.
+    IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops')
+       OR EXISTS (SELECT FROM pg_index AS i
+                  WHERE i.indrelid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS) THEN
+        RAISE EXCEPTION 'FAIL: the ops stage was marked complete, or its table indexed, by its parts';
+    END IF;
+    FOREACH _part IN ARRAY _order LOOP
+        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6636);
+    END LOOP;
+    IF (SELECT count(*) FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops') <> 1 THEN
+        RAISE EXCEPTION 'FAIL: the ops stage of 6630-6636 has % markers after its index steps, not 1',
+            (SELECT count(*) FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops');
+    END IF;
     IF NOT EXISTS (
         SELECT FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.slot = _slot AND m.stage = 'ops' AND m.first_block = 6630 AND m.last_block = 6636
@@ -224,10 +243,10 @@ $parts$;
 
 
 -- Stages _first.._last's authored_ops and exact_rc parts, the last part first and the first part
--- last, after its slot step and ops parts (which find a range already staged so and stage nothing);
--- or, _chained, after its slot step only, each part k right after ops part k, as a chain of
--- shared_batch_stage_chains(). Fails unless each stage is marked complete only once its last
--- part is in, and the three stages then hold prepare_batch_authored_ops', prepare_batch_exact_rc's
+-- last, after its slot step, ops parts and the ops stage's index steps (which find a range already
+-- staged so and stage nothing); or, _chained, after its slot step only, the index step and the
+-- parts k right after ops part k, as a chain of shared_batch_stage_chains(). Fails unless each
+-- stage is marked complete only once its last part is in, and the three stages then hold prepare_batch_authored_ops', prepare_batch_exact_rc's
 -- and prepare_batch_custom_json_ops' rows for the range, as multisets. Returns each part's sub-range
 -- and its staged rows of each stage (of custom_json_ops, those with a share).
 CREATE FUNCTION pg_temp.ci_readers_staged(_first INT, _last INT, _chained BOOLEAN DEFAULT FALSE)
@@ -261,7 +280,9 @@ BEGIN
                 RAISE EXCEPTION 'FAIL: %-%: a stage was marked complete before chain % was staged', _first, _last, _part;
             END IF;
             PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
-            -- Before the ops parts of the chains after this one: each reads only ops part k.
+            -- Before the ops parts of the chains after this one: each reads only ops part k, and
+            -- the index step does nothing until the last chain's.
+            PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, _first, _last);
             PERFORM haf_stats_app.stage_shared_batch('authored_ops_' || _part, _first, _last);
             PERFORM haf_stats_app.stage_shared_batch('exact_rc_' || _part, _first, _last);
             IF (SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker AS m
@@ -273,6 +294,9 @@ BEGIN
     ELSE
         FOR _part IN 0 .. _parts - 1 LOOP
             PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
+        END LOOP;
+        FOR _part IN 0 .. _parts - 1 LOOP
+            PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, _first, _last);
         END LOOP;
 
         FOREACH _stage IN ARRAY ARRAY['authored_ops', 'exact_rc'] LOOP
@@ -402,7 +426,7 @@ $readers$;
 -- it, as CI's is: no hive.app_attach_staged_operations, so the ops parts copy from hafd.operations.
 -- Here, first, that every one of their markers says so ('own'), and that nothing attaches or joins
 -- a stage there. Then blocks 6500-6636 (both fixtures above) are staged and every processor group
--- applies them: the slot step, the ops parts and the reader parts in turn, and each group through
+-- applies them: the slot step, the ops parts, then the index steps and the reader parts, and each group through
 -- process_processor_group, as the parallel sync runs them; every group but financial, whose
 -- processor this lane does not load (it reads only the ops stage, whose rows are compared here):
 --
@@ -479,8 +503,8 @@ $fn$;
 CREATE TABLE hafd.ci_stage_attaches (n INT, first_block INT, last_block INT, covered BOOLEAN);
 GRANT SELECT, INSERT, DELETE ON hafd.ci_stage_attaches TO haf_stats_owner;
 
--- Stages _first.._last as the parallel sync does, the slot step, the ops parts and the reader
--- parts, each step on its own; with ci.haf_stage_last set to _gone_last once the slot step ran,
+-- Stages _first.._last as the parallel sync does, the slot step, the ops parts, then the ops
+-- stage's index steps and the reader parts, each step on its own; with ci.haf_stage_last set to _gone_last once the slot step ran,
 -- when given. Then every group applies the range (process_processor_group), but financial when its
 -- processor is not loaded. Returns the batch's ops source; the stages the groups attach
 -- (attach_shared_batch_stage), then a line per stage with its rows' digest; the rows in the
@@ -490,7 +514,7 @@ RETURNS TABLE (ops_source TEXT, staged TEXT, copied BIGINT, attaches TEXT)
 LANGUAGE plpgsql
 AS $fn$
 DECLARE
-    _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _step TEXT;
     _shared TEXT [];
     _group TEXT;
     _stage TEXT;
@@ -508,12 +532,15 @@ BEGIN
     IF _gone_last IS NOT NULL THEN
         PERFORM set_config('ci.haf_stage_last', _gone_last::TEXT, FALSE);
     END IF;
-    FOR k IN 0 .. _parts - 1 LOOP
-        PERFORM haf_stats_app.stage_shared_batch('ops_' || k, _first, _last);
-    END LOOP;
-    FOR k IN 0 .. _parts - 1 LOOP
-        PERFORM haf_stats_app.stage_shared_batch('authored_ops_' || k, _first, _last);
-        PERFORM haf_stats_app.stage_shared_batch('exact_rc_' || k, _first, _last);
+    -- The steps of every level after the slot's, in level order.
+    FOR _step IN
+        SELECT s.step
+        FROM jsonb_array_elements(haf_stats_app.shared_batch_stage_levels()) WITH ORDINALITY AS l (level, n)
+        CROSS JOIN LATERAL jsonb_array_elements_text(l.level) WITH ORDINALITY AS s (step, i)
+        WHERE l.n > 1
+        ORDER BY l.n, s.i
+    LOOP
+        PERFORM haf_stats_app.stage_shared_batch(_step, _first, _last);
     END LOOP;
     ops_source := haf_stats_app.shared_batch_ops_source(_first, _last);
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I',
