@@ -139,6 +139,38 @@ def test_the_image_hands_the_wrapper_its_version_and_how_to_read_the_installed_o
     assert query == INSTALLED_VERSION_QUERY
 
 
+@pytest.mark.parametrize("baked,stamped,expected", [
+    ("ab6d7c4b", "0123abcd", "0123abcd"),
+    (None, "0123abcd", "0123abcd"),
+    ("ab6d7c4b", "x'; DROP SCHEMA hive; --", "unspecified"),
+])
+def test_a_stamped_git_hash_is_the_version_the_image_installs(
+        bash: str, tmp_path: Path, baked: str | None, stamped: str, expected: str) -> None:
+    """AIDEV's publish stamps HAF_STATS_GIT_HASH into an image built without GIT_HASH, and
+    re-tags it for later commits whose inputs did not change: the stamp, not the baked
+    db/version.sql, names the commit. Checked like the build arg, since it is written into SQL.
+    """
+    from tests.unit.test_version_provenance import _bake
+
+    app = tmp_path / "app"
+    shutil.copytree(REPO / "scripts", app / "scripts")
+    (app / "db").mkdir()
+    (app / "db" / "version.sql").write_text(_bake(bash, tmp_path, baked), encoding="utf-8")
+    _, _, wrapper = make_install_stubs(tmp_path)
+    run_install(bash, tmp_path, wrapper, script=app / "scripts" / "install_app.sh",
+                env_extra={"HAF_STATS_GIT_HASH": stamped})
+    version, query = (tmp_path / "version.env").read_text().split("\n")
+    assert version == expected
+    assert query == INSTALLED_VERSION_QUERY
+
+
+def test_a_stamped_git_hash_turns_upgrade_detection_on_in_a_checkout(bash: str, tmp_path: Path) -> None:
+    _, _, wrapper = make_install_stubs(tmp_path)
+    r = run_install(bash, tmp_path, wrapper, env_extra={"HAF_STATS_GIT_HASH": "0123abcd"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert (tmp_path / "version.env").read_text() == f"0123abcd\n{INSTALLED_VERSION_QUERY}"
+
+
 def test_the_installed_version_query_reads_the_column_the_install_writes() -> None:
     sql = (REPO / "db" / "haf_stats_app.sql").read_text(encoding="utf-8")
     assert re.search(r"CREATE TABLE IF NOT EXISTS haf_stats_app\.app_version \(\s*git_hash TEXT",

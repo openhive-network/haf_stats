@@ -813,6 +813,10 @@ docker build --build-arg GIT_HASH="$(git rev-parse HEAD | cut -c1-8)" -t haf_sta
 ```
 
 `GIT_HASH` is what `GET /version` and `get_health.version` report.
+An image AIDEV publishes is built without it and carries the commit in its environment
+instead, as `HAF_STATS_GIT_HASH` (`.aidev/project.yaml`, `publish:`): `install_app` records
+that value in place of the baked one, checked the same way. A container given
+`HAF_STATS_GIT_HASH` reports it whichever way its image was built.
 
 - **Pass the argument.** Omit it and the build bakes `unspecified`, which
   `install_app` warns about. It reads as unset on purpose: an earlier default of `unknown`
@@ -1416,8 +1420,8 @@ as hive/haf_api_node!296 proposes — has to be stopped too.
 **The wrapper's own check.** A psql base image with the wrapper from
 hive/common-ci-configuration#85 makes the same decision itself; this image's base, `psql:14-4`,
 has it. The install hands the wrapper
-the version this image installs (`HAF_APP_INSTALL_VERSION`, read from the baked
-`db/version.sql`) and how to read the installed one (`HAF_APP_INSTALLED_VERSION_QUERY`,
+the version this image installs (`HAF_APP_INSTALL_VERSION`: `HAF_STATS_GIT_HASH` when set,
+else the baked `db/version.sql`) and how to read the installed one (`HAF_APP_INSTALLED_VERSION_QUERY`,
 `SELECT git_hash FROM haf_stats_app.app_version LIMIT 1`). With the lock held:
 - a rerun of the installed version still skips, exit 0;
 - a different version, or none installed, exits 1 naming the holder, rather than leave the

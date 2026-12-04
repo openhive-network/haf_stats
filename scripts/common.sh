@@ -359,13 +359,31 @@ refuse_if_parallel_batch_pending() {
     fi
 }
 
-# The version this image installs: the git hash db/version.sql writes into app_version
-# (Dockerfile). Empty without the file (a checkout: the build generates it) and for an image
-# built without a usable GIT_HASH ("unspecified"): versions cannot tell an upgrade apart then.
-image_app_version() {
-    local f="${HAF_STATS_VERSION_SQL:-${SCRIPT_DIR}/../db/version.sql}" v
+# The git hash this image installs into app_version. HAF_STATS_GIT_HASH wins when set: AIDEV's
+# publish stamps it into the image's environment (.aidev/project.yaml, publish.images
+# stamp_env), so an image re-tagged for a later commit whose inputs did not change names that
+# commit, while its baked db/version.sql (Dockerfile GIT_HASH, CI's builds) names the one it
+# was built at. Checked like the Dockerfile's GIT_HASH, since install_app.sh writes it into SQL:
+# anything outside [A-Za-z0-9._-] is "unspecified". Otherwise what db/version.sql writes; empty
+# without the file (a checkout: the build generates it).
+image_git_hash() {
+    local f="${HAF_STATS_VERSION_SQL:-${SCRIPT_DIR}/../db/version.sql}"
+    if [ -n "${HAF_STATS_GIT_HASH:-}" ]; then
+        case "${HAF_STATS_GIT_HASH}" in
+            *[!A-Za-z0-9._-]*) printf 'unspecified' ;;
+            *) printf '%s' "${HAF_STATS_GIT_HASH}" ;;
+        esac
+        return 0
+    fi
     [ -f "$f" ] || return 0
-    v="$(sed -n "s/.*VALUES ('\([A-Za-z0-9._-]*\)').*/\1/p" "$f")"
+    sed -n "s/.*VALUES ('\([A-Za-z0-9._-]*\)').*/\1/p" "$f"
+}
+
+# The version this image installs (image_git_hash). Empty also for an image without a usable
+# hash ("unspecified"): versions cannot tell an upgrade apart then.
+image_app_version() {
+    local v
+    v="$(image_git_hash)"
     [ "$v" = "unspecified" ] || printf '%s' "$v"
 }
 
