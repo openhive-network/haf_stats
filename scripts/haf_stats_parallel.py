@@ -13,10 +13,11 @@ Here, for one range:
     haf_stats_app.shared_batch_stage_levels(), in level order (or, once split, in the chains
     below), each in a transaction of its own that commits the staged rows
     (haf_stats_app.stage_shared_batch, db/process_block_range.sql, "Shared batch staging"). Then
-    the processor groups (haf_stats_app.processor_groups()) are dealt out in call order to at most
-    HAF_STATS_SYNC_PARALLELISM worker connections, which run at once; a connection runs its groups
-    one after another, each in a transaction of its own that reads the shared staging and commits
-    the group's writes with its progress row (haf_stats_app.process_processor_group). Once every
+    the processor groups (haf_stats_app.processor_groups()) are dealt out to at most
+    HAF_STATS_SYNC_PARALLELISM worker connections (see "Dealing the groups" below), which run at
+    once; a connection runs its groups one after another, each in a transaction of its own that
+    reads the shared staging and commits the group's writes with its progress row
+    (haf_stats_app.process_processor_group). Once every
     group has committed, haf_stats_app.finish_parallel_range runs in the driver's transaction and
     the driver commits. If a staging step or a group fails, the steps and groups after it on its
     connection do not run, the first failure is raised once every connection has finished, the
@@ -107,6 +108,16 @@ haf_stats.processor_timings on, the staging ahead also logs its steps' timings u
 staged, which may be a range the driver never delivers. scripts/processor_timings_report.py reads
 both.
 
+Dealing the groups: the first batch's groups, and any batch after one that left a group without
+its seconds, are dealt in call order, connection i running groups i, i + n, ... of n connections,
+so the shards of one group, which are next to each other in the call order, go to different
+connections. Every other batch's are dealt by the seconds each group took in the batch before,
+longest first, each to the connection whose groups so far add up to the least time -- on a tie,
+one without a shard of the same group, then the one with the fewest groups: the batch's groups end
+about when its longest group or its share of the total does. A shard is named <group>_<i>
+(haf_stats_app.users_shards(), custom_json_shards()). In call order, with fewer connections than
+groups, two long groups could share a connection whatever the others took (#186).
+
 The worker connections use the driver's connection parameters (conn.get_dsn_parameters(), so
 the same application_name the rebuild scripts look for) and the password the driver's
 connection authenticated with (conn.info.password), whether it came from the URL, PGPASSWORD
@@ -129,6 +140,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -263,7 +275,10 @@ class ParallelCoordinator:
         self._db_error = db_error
         self._idle: queue.SimpleQueue[_Connection] = queue.SimpleQueue()
         self._executor: ThreadPoolExecutor | None = None
-        self._group_shares: list[list[str]] | None = None
+        self._groups: list[str] | None = None
+        self._workers = 0
+        # Each group's seconds in the last batch that reported them.
+        self._group_seconds: dict[str, float] = {}
         self._stage_levels: list[list[str]] | None = None
         self._stage_chains: list[list[list[str]]] | None = None
         # How long staging the last batch took.
@@ -288,7 +303,7 @@ class ParallelCoordinator:
         if not massive:
             cur.execute("CALL haf_stats_app.process_blocks(%s::hive.blocks_range)", (f"({first_block},{last_block})",))
             return
-        if self._group_shares is None or self._executor is None or self._retention is None:
+        if self._groups is None or self._executor is None or self._retention is None:
             raise RuntimeError("the coordinator has no groups, staging steps or retention thread")
         params = _worker_connection_params(conn)
         if staged_ahead is not None and (staged_ahead.first_block, staged_ahead.last_block) == (first_block, last_block):
@@ -308,11 +323,13 @@ class ParallelCoordinator:
         self._ahead = self._executor.submit(
             self._stage_ahead, params, self._stage_phases(), last_block + 1, last_block + self._batch_blocks
         )
-        self._run_at_once(params, "processor groups", _GROUP_SQL, self._group_shares, first_block, last_block)
+        shares = _deal(self._groups, self._workers, self._group_seconds)
+        self._run_at_once(params, "processor groups", _GROUP_SQL, shares, first_block, last_block)
         self._retentions.append(self._retention.submit(self._run_retention, params, first_block, last_block))
         finish_started = time.monotonic()
         cur.execute("SELECT haf_stats_app.finish_parallel_range(%s, %s)", (first_block, last_block))
         group_seconds: dict[str, float | None] = cur.fetchone()[0]
+        self._group_seconds = {g: t for g, t in group_seconds.items() if t is not None}
         phases = {
             "begin": staging_started - started,
             "staging": groups_started - staging_started,
@@ -423,8 +440,8 @@ class ParallelCoordinator:
                     " haf_stats_app.shared_batch_stage_chains()")
         groups, levels, chains = cur.fetchone()
         workers = min(self._parallelism, len(groups))
-        # Dealt out in call order: connection i runs groups i, i + workers, ...
-        self._group_shares = [list(groups[i::workers]) for i in range(workers)]
+        self._groups = list(groups)
+        self._workers = workers
         self._stage_levels = [list(level) for level in levels]
         self._stage_chains = [[list(level) for level in chain] for chain in chains]
         if (sorted(step for chain in self._stage_chains for level in chain for step in level)
@@ -623,6 +640,28 @@ def _results(futures: Sequence[Future[Any]]) -> list[Any]:
     if failed is not None:
         raise failed
     return [f.result() for f in futures]
+
+
+_SHARD_SUFFIX = re.compile(r"_\d+$")
+
+
+def _deal(groups: Sequence[str], workers: int, seconds: Mapping[str, float]) -> list[list[str]]:
+    """`groups` dealt out to `workers` connections, each connection's in call order: in call order
+    unless `seconds` holds every group's, otherwise longest first, each to the connection with the
+    least time so far, then without a shard of the same group, then the fewest groups, then the
+    lowest index."""
+    if any(g not in seconds for g in groups):
+        return [list(groups[i::workers]) for i in range(workers)]
+    order = {g: i for i, g in enumerate(groups)}
+    shares: list[list[str]] = [[] for _ in range(workers)]
+    loads = [0.0] * workers
+    for group in sorted(groups, key=lambda g: (-seconds[g], order[g])):
+        family = _SHARD_SUFFIX.sub("", group)
+        i = min(range(workers), key=lambda k: (
+            loads[k], any(_SHARD_SUFFIX.sub("", g) == family for g in shares[k]), len(shares[k]), k))
+        shares[i].append(group)
+        loads[i] += seconds[group]
+    return [sorted(share, key=order.__getitem__) for share in shares if share]
 
 
 def _critical(stage_seconds: float, group_seconds: Mapping[str, float | None]) -> str:

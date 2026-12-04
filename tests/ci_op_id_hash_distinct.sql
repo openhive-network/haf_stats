@@ -114,11 +114,13 @@ DECLARE
     _ids BIGINT [];
 BEGIN
     _m := regexp_match(
-        pg_get_functiondef('haf_stats_app.process_active_users(INT, INT)'::REGPROCEDURE),
+        pg_get_functiondef('haf_stats_app.process_active_users(INT, INT, INT)'::REGPROCEDURE),
         'batch_op AS MATERIALIZED \(([^;]*?)\n    \),');
     IF _m IS NULL THEN
         RAISE EXCEPTION 'FAIL: process_active_users no longer has batch_op AS MATERIALIZED as written here; update the check';
     END IF;
+    -- Planned as the whole batch's, the unsharded group's and the first users shard's.
+    _m[1] := replace(_m[1], '_shard', 'NULL::INT');
     IF pg_temp.ci_plan_hashes(_m[1]) THEN
         RAISE EXCEPTION 'FAIL: batch_op can be planned as a hash over op ids: %', _m[1];
     END IF;

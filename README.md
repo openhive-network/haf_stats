@@ -888,11 +888,11 @@ stops instead of proceeding ([#75](https://gitlab.syncad.com/hive/haf_stats/-/is
 connections the massive sync spreads each batch over. With `1` every batch runs in one
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
-batch's processors run in eight groups (`haf_stats_app.processor_groups()`, described in
+batch's processors run in eleven groups (`haf_stats_app.processor_groups()`, described in
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
-logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than eight
-adds nothing, because there are eight groups. Staging the next batch takes up to eight more
+logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than eleven
+adds nothing, because there are eleven groups. Staging the next batch takes up to eight more
 connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
@@ -900,7 +900,30 @@ Four of the groups are shards of `process_custom_json`
 `custom_json_3` (`haf_stats_app.custom_json_shards()`): shard *i* writes the
 `account_custom_json_daily` rows of the accounts whose id is *i* modulo 4, so the shards write
 disjoint keys and run at once. Each has its own progress row, and the single-session path runs
-them one after another. From about block 57M, where most operations are custom_json, the
+them one after another.
+
+Four more are shards of the users group
+([#186](https://gitlab.syncad.com/hive/haf_stats/-/issues/186)), `users_0` to `users_3`
+(`haf_stats_app.users_shards()`): shard *i* writes the `active_users_daily` and
+`account_cohort_members` rows of the accounts whose id is *i* modulo 4. Past 55M on steem-20 the
+users group, then one group, was the slowest in most batches, 5 s of a 6.9 s batch, and raising
+the parallelism did not help. The rows keyed by day are each one shard's, so no two shards
+upsert one row: `users_0` counts the batch's operations into `active_user_ops_daily` (an
+operation signed by accounts of several shards counts once), and `users_3` refreshes
+`active_users_period_counts`, `active_users_account_monthly` and `account_cohort_retention`, or
+records them deferred during massive sync. The single-session path runs `users_3` last, so its
+refreshes read every shard's rows. Redefining `users_shards()` as `{users}` makes the group one
+again, as it was; the CI sync compares the two (`tests/ci_parallel_sync_equality.sh`).
+
+The first batch's groups are dealt to the connections in call order, so the shards of one group,
+which are next to each other, go to different connections. Each later batch's are dealt by the
+seconds each group took in the batch before (`group_seconds`, below), longest first, each to the
+connection whose groups add up to the least time so far, and on a tie to one without a shard of
+the same group. So a batch's groups take about the longest group, or the eleven groups' total
+divided by the parallelism, whichever is more. With the past-55M times above (content 3.7 s,
+financial 1.7 s, network and each custom_json shard 1.6 s, and the users group's 5 s in four
+shards) that total is about 18 s, so it takes a parallelism of 5 to bring the groups near 4 s and
+6 or more to leave the content group, still one group, as what bounds them. From about block 57M, where most operations are custom_json, the
 custom_json group was the slowest: on steem-20 at 60M its batch took 14.5 s, against 12.7 s of
 staging, 6 s for users and under 2 s each for financial and network. Almost all of that was its
 join of signers to ops, which hashed op ids. `hashint8` folds an op id's block number onto its
