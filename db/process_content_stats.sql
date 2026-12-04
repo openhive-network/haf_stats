@@ -1,10 +1,12 @@
 SET ROLE haf_stats_owner;
 
--- Feature: content & engagement stats. One processor, four consumers that share
+-- Feature: content & engagement stats. Two processors, four consumers that share
 -- the same comment-op and vote-op scans (so the two highest-volume op streams are
--- read once per batch, not once per feature):
+-- read once per batch, not once per feature): process_content_stats reads the comment
+-- ops, process_content_votes the vote ops, and no table is written by both (see
+-- "Processor" below):
 --   * get_account_content_stats    — per-account posts/comments/votes/replies
---                                    (table account_content_daily)
+--                                    (tables account_content_daily + account_vote_daily)
 --   * get_network_content_volume   — network-wide created posts/comments + authors
 --                                    (tables network_content_daily +
 --                                    network_author_daily, state comment_registry)
@@ -12,8 +14,9 @@ SET ROLE haf_stats_owner;
 --                                    (tables network_vote_daily + network_voter_daily)
 --   * get_network_engagement       — per-post vote/reply counts for engagement quality
 --                                    metrics (avg votes/comments per post, zero-
---                                    engagement percentages; table post_engagement, or
---                                    hivemind's posts and votes on the hivemind source)
+--                                    engagement percentages; tables post_engagement +
+--                                    post_engagement_votes, or hivemind's posts and votes
+--                                    on the hivemind source)
 --
 -- Author rewards are NOT stored here: they already live in
 -- haf_stats_backend.account_financial_daily (process_financial.sql) and the
@@ -28,8 +31,6 @@ CREATE TABLE IF NOT EXISTS haf_stats_backend.account_content_daily (
     day DATE NOT NULL,
     posts INT NOT NULL DEFAULT 0,
     comments INT NOT NULL DEFAULT 0,
-    votes_cast INT NOT NULL DEFAULT 0,
-    votes_received INT NOT NULL DEFAULT 0,
     replies_received INT NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, day)
 );
@@ -44,6 +45,23 @@ CREATE TABLE IF NOT EXISTS haf_stats_backend.account_content_daily (
 DROP INDEX CONCURRENTLY IF EXISTS haf_stats_backend.idx_acd_account_day;
 
 GRANT SELECT ON haf_stats_backend.account_content_daily TO haf_stats_user;
+
+-- The per-account vote counts of get_account_content_stats: votes cast by the account
+-- (voter) and received on its posts and comments (author), every vote op counted, unvotes
+-- included. A table of their own, not columns of account_content_daily, so that
+-- process_content_votes writes no row process_content_stats writes: the two run at once in
+-- the parallel sync (db/process_block_range.sql, "Processor groups"), and upserts of the same
+-- (account, day) rows would wait on each other's row locks until commit, or deadlock. The
+-- endpoint adds the two tables' periods up.
+CREATE TABLE IF NOT EXISTS haf_stats_backend.account_vote_daily (
+    account_id INT NOT NULL,
+    day DATE NOT NULL,
+    votes_cast INT NOT NULL DEFAULT 0,
+    votes_received INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, day)
+);
+
+GRANT SELECT ON haf_stats_backend.account_vote_daily TO haf_stats_user;
 
 -- Content-volume state & aggregates (get_network_content_volume), populated from
 -- the same comment-op scan as the per-account stats below.
@@ -135,7 +153,8 @@ DROP INDEX IF EXISTS haf_stats_backend.idx_acomd_account_day;
 -- distinct posts dated by first creation, whereas network_content_daily.posts
 -- counts every create event by its own day — the two diverge by the number of
 -- re-creations (small; ~155 over the first 5M blocks).
--- vote_count and reply_count accumulate across processor batches via bulk UPDATE.
+-- reply_count accumulates across processor batches via bulk UPDATE; the vote count is in
+-- post_engagement_votes below.
 --
 -- Written by the internal content source only. On the hivemind source the same per-post counts
 -- are read from hivemind's hive_posts and hive_votes when the rollup is refreshed (see "Rollup
@@ -144,7 +163,6 @@ CREATE TABLE IF NOT EXISTS haf_stats_backend.post_engagement (
     author_id INT NOT NULL,
     permlink TEXT NOT NULL,
     post_day DATE NOT NULL,
-    vote_count INT NOT NULL DEFAULT 0,
     reply_count INT NOT NULL DEFAULT 0,
     PRIMARY KEY (author_id, permlink)
 );
@@ -176,6 +194,22 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pe_post_day
 ON haf_stats_backend.post_engagement (post_day);
 
 GRANT SELECT ON haf_stats_backend.post_engagement TO haf_stats_user;
+
+-- Each root post's vote count for get_network_engagement: vote ops with a non-zero weight on
+-- the post, from its first creation on (the batch that creates it included). A row only for a
+-- post with such a vote: no row is a count of 0. Its own table rather than a column of
+-- post_engagement for the reason account_vote_daily is: process_content_votes writes it while
+-- process_content_stats inserts posts and adds replies. A vote counts when its post has a
+-- post_engagement row, or is created as a root post in the vote's batch (see
+-- process_content_votes for why that is the same set however the two processors' commits fall).
+CREATE TABLE IF NOT EXISTS haf_stats_backend.post_engagement_votes (
+    author_id INT NOT NULL,
+    permlink TEXT NOT NULL,
+    vote_count INT NOT NULL,
+    PRIMARY KEY (author_id, permlink)
+);
+
+GRANT SELECT ON haf_stats_backend.post_engagement_votes TO haf_stats_user;
 
 -- Pre-aggregated endpoint rollup for get_network_engagement. One row per (period_type, period)
 -- with five additive metrics; the endpoint reconstructs avg_votes_per_post = sum_votes /
@@ -215,6 +249,64 @@ CREATE TABLE IF NOT EXISTS haf_stats_backend.engagement_touched_days (
 );
 
 GRANT SELECT ON haf_stats_backend.engagement_touched_days TO haf_stats_user;
+
+-- The creation-days process_content_votes touches (a post_engagement_votes count changed),
+-- drained with engagement_touched_days by refresh_engagement_touched. Apart from it because the
+-- two processors run at once in the parallel sync: inserts of the same day by both would wait
+-- on each other until commit, or deadlock.
+CREATE TABLE IF NOT EXISTS haf_stats_backend.engagement_vote_touched_days (
+    day DATE NOT NULL PRIMARY KEY
+);
+
+GRANT SELECT ON haf_stats_backend.engagement_vote_touched_days TO haf_stats_user;
+
+-- A deployment synced before the vote counts had tables of their own keeps them in
+-- account_content_daily.votes_cast/votes_received and post_engagement.vote_count. Each is moved
+-- once, in one transaction with the DROP COLUMN, so an install interrupted part way leaves the
+-- columns and nothing moved, and the next install moves them again. Rows as the processors
+-- write them: an account-day with no vote, or a post with no non-zero vote, gets no vote row,
+-- and an account_content_daily row left with no content count is deleted (the processor never
+-- writes one, and rebuild_content_volume.sh's parity check holds it to that). The DROPs are the
+-- only steps that take the table's ACCESS EXCLUSIVE lock, under apply_schema_migration's
+-- lock_timeout; a last failed attempt rolls the move back with it.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute AS a
+        WHERE a.attrelid = 'haf_stats_backend.account_content_daily'::REGCLASS
+          AND a.attname = 'votes_cast' AND NOT a.attisdropped
+    ) THEN
+        INSERT INTO haf_stats_backend.account_vote_daily (account_id, day, votes_cast, votes_received)
+        SELECT acd.account_id, acd.day, acd.votes_cast, acd.votes_received
+        FROM haf_stats_backend.account_content_daily AS acd
+        WHERE acd.votes_cast <> 0 OR acd.votes_received <> 0;
+        DELETE FROM haf_stats_backend.account_content_daily AS acd
+        WHERE acd.posts = 0 AND acd.comments = 0 AND acd.replies_received = 0;
+        PERFORM haf_stats_app.apply_schema_migration(
+            TRUE,
+            'ALTER TABLE haf_stats_backend.account_content_daily DROP COLUMN IF EXISTS votes_cast',
+            'account_content_daily.votes_cast moved to account_vote_daily');
+        PERFORM haf_stats_app.apply_schema_migration(
+            TRUE,
+            'ALTER TABLE haf_stats_backend.account_content_daily DROP COLUMN IF EXISTS votes_received',
+            'account_content_daily.votes_received moved to account_vote_daily');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute AS a
+        WHERE a.attrelid = 'haf_stats_backend.post_engagement'::REGCLASS
+          AND a.attname = 'vote_count' AND NOT a.attisdropped
+    ) THEN
+        INSERT INTO haf_stats_backend.post_engagement_votes (author_id, permlink, vote_count)
+        SELECT pe.author_id, pe.permlink, pe.vote_count
+        FROM haf_stats_backend.post_engagement AS pe
+        WHERE pe.vote_count <> 0;
+        PERFORM haf_stats_app.apply_schema_migration(
+            TRUE,
+            'ALTER TABLE haf_stats_backend.post_engagement DROP COLUMN IF EXISTS vote_count',
+            'post_engagement.vote_count moved to post_engagement_votes');
+    END IF;
+END
+$$;
 
 -- Daily created-content counters (additive across batches). edits is stored too
 -- so the invariant posts + comments + edits = raw comment_operation count stays
@@ -662,10 +754,10 @@ $$;
 -- ---------------------------------------------------------------------------
 -- Presence-set retention
 --
--- network_voter_daily and network_author_daily are read only by the processor: the period
+-- network_voter_daily and network_author_daily are read only by the processors: the period
 -- refreshes re-aggregate the day/week/month periods a batch touches, and process_content_cohorts
 -- reads the author set over its own batch's days. Called on every batch that crosses a refresh
--- boundary, this deletes the rows no later read can reach:
+-- boundary, these delete the rows no later read can reach:
 --   * voters before the start of the oldest week or month of _refresh_lo, the day the batch's
 --     refresh starts from (a later batch's refresh starts at or after it);
 --   * authors before that day, or the cohort window (181 days) before _batch_first, whichever
@@ -678,6 +770,12 @@ $$;
 -- complete, since every block before this batch is processed -- are restated here, once, and
 -- the record moves up to _refresh_lo. A week or month that _refresh_lo is still in is restated
 -- again from the record later, and from its start every row is kept.
+--
+-- The author set is process_content_stats' (prune_content_presence, its record
+-- 'process_content_stats'), the voter set process_content_votes' (prune_vote_presence, its record
+-- 'process_content_votes'): each processor prunes and restates only what it writes, so the two
+-- never write the same row when they run at once. Both records are kept from the same day by
+-- the same batches, so each set keeps the rows it kept when one processor pruned both.
 --
 -- So a full refresh from genesis (refresh_network_*_periods(<genesis>, NULL)) can no longer
 -- restate the unique voters/authors of a pruned period: the rollups it would rewrite are the
@@ -705,7 +803,6 @@ BEGIN
     END IF;
 
     IF DATE_TRUNC('month', _deferred) < DATE_TRUNC('month', _refresh_lo) THEN
-        PERFORM haf_stats_app.refresh_network_vote_periods(_deferred, _refresh_lo - 1);
         PERFORM haf_stats_app.refresh_network_content_periods(_deferred, _refresh_lo - 1);
         UPDATE haf_stats_app.deferred_rollup_refreshes SET dirty_from = _refresh_lo
         WHERE processor = 'process_content_stats';
@@ -715,8 +812,38 @@ BEGIN
     -- LEAST ignores the NULL of "nothing deferred".
     _lo := LEAST(_refresh_lo, _deferred);
     _keep := LEAST(DATE_TRUNC('week', _lo), DATE_TRUNC('month', _lo))::DATE;
-    DELETE FROM haf_stats_backend.network_voter_daily WHERE day < _keep;
     DELETE FROM haf_stats_backend.network_author_daily WHERE day < LEAST(_keep, _batch_first - 181);
+END;
+$$;
+
+DROP FUNCTION IF EXISTS haf_stats_app.prune_vote_presence;
+CREATE OR REPLACE FUNCTION haf_stats_app.prune_vote_presence(
+    _refresh_lo DATE
+)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    _deferred DATE := (
+        SELECT d.dirty_from FROM haf_stats_app.deferred_rollup_refreshes AS d
+        WHERE d.processor = 'process_content_votes'
+    );
+    _lo DATE;
+BEGIN
+    IF _refresh_lo IS NULL THEN
+        RETURN;
+    END IF;
+
+    IF DATE_TRUNC('month', _deferred) < DATE_TRUNC('month', _refresh_lo) THEN
+        PERFORM haf_stats_app.refresh_network_vote_periods(_deferred, _refresh_lo - 1);
+        UPDATE haf_stats_app.deferred_rollup_refreshes SET dirty_from = _refresh_lo
+        WHERE processor = 'process_content_votes';
+        _deferred := _refresh_lo;
+    END IF;
+
+    _lo := LEAST(_refresh_lo, _deferred);
+    DELETE FROM haf_stats_backend.network_voter_daily
+    WHERE day < LEAST(DATE_TRUNC('week', _lo), DATE_TRUNC('month', _lo))::DATE;
 END;
 $$;
 
@@ -1153,7 +1280,7 @@ $$;
 --     root creation -- exact;
 --   * reply_count: direct replies created under any root incarnation of that key from its first
 --     root creation on, deleted ones included -- exact (hive_posts keeps a deleted reply's row);
---   * vote_count: post_engagement counts vote ops with a non-zero weight. hive_votes keeps one row
+--   * the vote count: post_engagement_votes counts vote ops with a non-zero weight. hive_votes keeps one row
 --     per (voter, post) with its current vote_percent and num_changes (vote ops after the first),
 --     so the count is each row's 1 + num_changes, less one where the vote now stands at 0%. That
 --     is exact unless a voter unvoted and then voted again (each such unvote counts here) or
@@ -1294,6 +1421,14 @@ RETURNS VOID
 LANGUAGE plpgsql
 AS $$
 BEGIN
+    -- The days process_content_votes touched join the rest here, where neither processor runs.
+    WITH moved AS (
+        DELETE FROM haf_stats_backend.engagement_vote_touched_days RETURNING day
+    )
+    INSERT INTO haf_stats_backend.engagement_touched_days (day)
+    SELECT day FROM moved
+    ON CONFLICT (day) DO NOTHING;
+
     -- Nothing mutated since the last refresh -> nothing to do (cheap common case for a LIVE
     -- batch on the boundary that produced no comments/votes).
     IF NOT EXISTS (SELECT 1 FROM haf_stats_backend.engagement_touched_days) THEN
@@ -1307,16 +1442,18 @@ BEGIN
     IF haf_stats_app.content_source() = 'hivemind' THEN
         PERFORM haf_stats_app.refresh_engagement_days_from_hivemind();
     ELSE
-        -- Each touched day is an idx_pe_post_day range.
+        -- Each touched day is an idx_pe_post_day range; a post without a vote row has 0 votes.
         INSERT INTO haf_stats_backend.engagement_period_counts
             (period_type, period, total_posts, sum_votes, sum_replies, zero_vote_posts, zero_comment_posts)
         SELECT 'day', pe.post_day,
                COUNT(*),
-               SUM(pe.vote_count),
+               COALESCE(SUM(pv.vote_count), 0),
                SUM(pe.reply_count),
-               COUNT(*) FILTER (WHERE pe.vote_count = 0),
+               COUNT(*) FILTER (WHERE pv.vote_count IS NULL),
                COUNT(*) FILTER (WHERE pe.reply_count = 0)
         FROM haf_stats_backend.post_engagement pe
+        LEFT JOIN haf_stats_backend.post_engagement_votes pv
+            ON pv.author_id = pe.author_id AND pv.permlink = pe.permlink
         WHERE pe.post_day IN (SELECT day FROM haf_stats_backend.engagement_touched_days)
         GROUP BY pe.post_day
         ON CONFLICT (period_type, period) DO UPDATE SET
@@ -1492,7 +1629,8 @@ BEGIN
 END;
 $$;
 
--- Empties post_engagement on a deployment that has switched to the hivemind source -- upgraded
+-- Empties post_engagement and post_engagement_votes on a deployment that has switched to the
+-- hivemind source -- upgraded
 -- from a release that wrote it there, or rebuilt from the internal source -- once
 -- engagement_period_counts has been rebuilt from hivemind. Both in the caller's transaction, so a
 -- failed rebuild keeps the table. Reports the rollup's all-time totals before and after, the
@@ -1507,7 +1645,8 @@ RETURNS VOID
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    _size CONSTANT TEXT := pg_size_pretty(pg_total_relation_size('haf_stats_backend.post_engagement'));
+    _size CONSTANT TEXT := pg_size_pretty(pg_total_relation_size('haf_stats_backend.post_engagement')
+                                          + pg_total_relation_size('haf_stats_backend.post_engagement_votes'));
     _unusable TEXT;
     _before TEXT;
     _after TEXT;
@@ -1535,8 +1674,8 @@ BEGIN
     INTO _after
     FROM haf_stats_backend.engagement_period_counts WHERE period_type = 'day';
 
-    TRUNCATE haf_stats_backend.post_engagement;
-    RAISE NOTICE 'haf_stats: engagement_period_counts rebuilt from hivemind (before: %; after: %); post_engagement (%) emptied',
+    TRUNCATE haf_stats_backend.post_engagement, haf_stats_backend.post_engagement_votes;
+    RAISE NOTICE 'haf_stats: engagement_period_counts rebuilt from hivemind (before: %; after: %); post_engagement and its votes (%) emptied',
         COALESCE(_before, 'empty'), COALESCE(_after, 'empty'), _size;
 END;
 $$;
@@ -1547,18 +1686,24 @@ $$;
 -- Optimisation notes (patterns borrowed from haf_block_explorer / balance_tracker
 -- HAF processors, which run over the same high-volume operation stream):
 --
---  * One statement, each table written once. The comment and vote ops come from the
---    batch's staged rows (prepare_batch_ops, db/process_block_range.sql), each read ONCE
---    into a MATERIALIZED CTE that fans out to every consumer (PG would otherwise inline
---    the CTE and re-read per consumer). The comment ops feed the comment_registry state,
---    the network_content_daily counters, the network_author_daily author set,
+--  * Two processors, one statement each, each table written once and by one of them. The
+--    comment and vote ops come from the batch's staged rows (prepare_batch_ops,
+--    db/process_block_range.sql), each read ONCE into a MATERIALIZED CTE that fans out to
+--    every consumer (PG would otherwise inline the CTE and re-read per consumer). In
+--    process_content_stats the comment ops feed the comment_registry state, the
+--    network_content_daily counters, the network_author_daily author set,
 --    account_content_daily (the author's posts/comments AND the parent author's
---    replies_received) and post_engagement (per-root-post reply counts); the vote ops
---    feed account_content_daily (votes_cast/received), the network_vote_daily counters,
---    the network_voter_daily voter set and post_engagement (per-post vote counts). The
---    two feeds of account_content_daily are one upsert, and those of post_engagement one
---    INSERT (new posts) plus one UPDATE (existing posts). delete_comment/ineffective_delete
---    ops are read too, but their volume is negligible.
+--    replies_received) and post_engagement (new root posts and their reply counts: one
+--    INSERT plus one UPDATE). delete_comment/ineffective_delete ops are read too, but their
+--    volume is negligible. In process_content_votes the vote ops feed account_vote_daily
+--    (votes_cast/received), the network_vote_daily counters, the network_voter_daily voter
+--    set and post_engagement_votes (per-post vote counts).
+--
+--  * Why two. Past block 55M the vote ops are most of the work, and the two run at once in
+--    the parallel sync (db/process_block_range.sql, "Processor groups"). Nothing the votes
+--    write depends on the create-vs-edit state, which is what keeps the comment side whole:
+--    it reads comment_registry as it stood before the batch, and a reply's community is its
+--    parent's row. So the vote counts have tables of their own, and no row is written by both.
 --
 --  * Count CREATES, not ops. comment_operation doubles as the edit op: the chain
 --    decides create-vs-edit by whether (author, permlink) already exists, and an
@@ -1593,36 +1738,58 @@ $$;
 --    compilation is pure overhead.
 -- ---------------------------------------------------------------------------
 
-DROP FUNCTION IF EXISTS haf_stats_app.process_content_stats;
-CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats(
+-- Recurrence guard for issue #42. Every counter of both processors accumulates additively
+-- (network_content_daily, account_content_daily, network_vote_daily, account_vote_daily), so
+-- replaying an already-counted block range silently doubles it — that is exactly how #42
+-- happened. The haf_stats HAF context is NON-FORKING (hive.app_context_set_non_forking,
+-- haf_stats_app.sql), so blocks are delivered strictly forward and never re-delivered
+-- by a reorg: the block path is the only caller (process_block_range <- main, or <-
+-- process_blocks under the HAF driver) and always passes _first_block = last_processed_block + 1.
+-- Any range overlapping the high-water mark is therefore an out-of-band reprocess, and
+-- reprocessing is never what the caller wants here. Refuse it instead of silently double-counting.
+DROP FUNCTION IF EXISTS haf_stats_app.refuse_content_reprocess;
+CREATE OR REPLACE FUNCTION haf_stats_app.refuse_content_reprocess(
+    _processor TEXT,
     _first_block INT,
     _last_block INT
 )
 RETURNS VOID
 LANGUAGE plpgsql
-SET jit = OFF
 AS $$
 DECLARE
     _high_water INT;
 BEGIN
+    SELECT COALESCE(MAX(last_processed_block), 0) INTO _high_water
+    FROM haf_stats_app.app_status;
 
+    IF _first_block <= _high_water THEN
+        RAISE EXCEPTION '%: refusing to reprocess blocks %..% (already counted through %). Its counters are additive, so this would double-count them (issue #42).',
+            _processor, _first_block, _last_block, _high_water
+            USING HINT = 'To repair content volume, run scripts/rebuild_content_volume.sh (it TRUNCATEs and replays cleanly). To re-replay from scratch, reset haf_stats_app.app_status.last_processed_block to 0 first.';
+    END IF;
+END;
+$$;
 
--- Recurrence guard for issue #42. Every counter below accumulates additively
--- (network_content_daily, account_content_daily, network_vote_daily), so replaying
--- an already-counted block range silently doubles it — that is exactly how #42
--- happened. The haf_stats HAF context is NON-FORKING (hive.app_context_set_non_forking,
--- haf_stats_app.sql), so blocks are delivered strictly forward and never re-delivered
--- by a reorg: the block path is the only caller (process_block_range <- main, or <- process_blocks under the HAF driver) and always
--- passes _first_block = last_processed_block + 1. Any range overlapping the high-water
--- mark is therefore an out-of-band reprocess, and reprocessing is never what the caller
--- wants here. Refuse it instead of silently double-counting.
-SELECT COALESCE(MAX(last_processed_block), 0) INTO _high_water
-FROM haf_stats_app.app_status;
+-- The batch's comment ops, and with _votes (the default, as a direct call makes it) first its
+-- vote ops (process_content_votes), so that a call applies the whole batch as the one statement
+-- did. The content processor group passes FALSE: the votes group applies them.
+DROP FUNCTION IF EXISTS haf_stats_app.process_content_stats;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats(
+    _first_block INT,
+    _last_block INT,
+    _votes BOOLEAN DEFAULT TRUE
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+BEGIN
 
-IF _first_block <= _high_water THEN
-    RAISE EXCEPTION 'process_content_stats: refusing to reprocess blocks %..% (already counted through %). Its counters are additive, so this would double-count them (issue #42).',
-        _first_block, _last_block, _high_water
-        USING HINT = 'To repair content volume, run scripts/rebuild_content_volume.sh (it TRUNCATEs and replays cleanly). To re-replay from scratch, reset haf_stats_app.app_status.last_processed_block to 0 first.';
+PERFORM haf_stats_app.refuse_content_reprocess('process_content_stats', _first_block, _last_block);
+
+-- First, so that this batch's boundary refresh below reads its vote counts.
+IF _votes THEN
+    PERFORM haf_stats_app.process_content_votes(_first_block, _last_block);
 END IF;
 
 -- On the hivemind source no batch may read hive_posts past what hivemind has written, so the
@@ -1649,6 +1816,40 @@ END IF;
 END;
 $$;
 
+-- The days a batch refreshes its content and vote rollups from and to, when it crosses a
+-- 1200-block (~1h) bucket boundary; NULLs when it does not. Every block processed since the
+-- previous refresh lies either in the bucket containing the batch's first block (LIVE batches
+-- that did not cross a boundary accumulate there, and can spill into the previous calendar day)
+-- or in the batch itself (a MASSIVE catch-up batch may span many buckets); the lower bound
+-- reaches back to that bucket's start, ((_first_block - 1) / 1200) * 1200, anchored on
+-- _first_block (not _last_block) so coverage stays correct even when a firing batch spans
+-- several buckets after a skipped one. See process_active_users for the full rationale.
+DROP FUNCTION IF EXISTS haf_stats_app.content_refresh_window;
+CREATE OR REPLACE FUNCTION haf_stats_app.content_refresh_window(
+    _first_block INT,
+    _last_block INT,
+    OUT first_day DATE,
+    OUT last_day DATE
+)
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+    IF (_last_block / 1200) = ((_first_block - 1) / 1200) THEN
+        RETURN;
+    END IF;
+    SELECT created_at::DATE INTO first_day FROM hafd.blocks WHERE num = GREATEST(((_first_block - 1) / 1200) * 1200, 1);
+    SELECT created_at::DATE INTO last_day FROM hafd.blocks WHERE num = _last_block;
+    -- The bucket's first block and _last_block are already-processed blocks, so their rows
+    -- normally exist. Guard the pathological case (a missing hafd.blocks row from a gap or
+    -- partial replay): a NULL first day would make the refresh silently roll up nothing, so fall
+    -- back to the batch's own first block (always present) to keep the touched days covered.
+    IF first_day IS NULL THEN
+        SELECT created_at::DATE INTO first_day FROM hafd.blocks WHERE num = _first_block;
+    END IF;
+END;
+$$;
+
 -- One range of process_content_stats, from the given source (see "Content source" above).
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_stats_range;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats_range(
@@ -1663,26 +1864,23 @@ AS $$
 DECLARE
     _first_day DATE;
     _last_day DATE;
-    _refresh_lo_block INT;
     _timed BOOLEAN;
     _t TIMESTAMPTZ;
 BEGIN
 
 PERFORM haf_stats_app.prepare_community_batch_stage();
+-- The vote ops only for stage_engagement_days_from_hivemind, on the hivemind source.
 PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[0, 1, 17, 73]);
 PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, _hivemind);
 
--- Comment and vote ops: ONE statement over the batch's staged ops, each table written once.
+-- Comment ops: ONE statement over the batch's staged ops, each table written once.
 --   comment_registry      — live-comment set, the create-vs-edit decision state
 --   network_content_daily — daily created posts/comments + edits counters
 --   network_author_daily  — distinct (day, author) set for exact unique authors
---   account_content_daily — author's posts/comments + parent's replies_received, and the
---                           voter's votes_cast + author's votes_received
---   post_engagement       — per-post reply and vote counts (insert new root posts seeded with
---                           this batch's counts + update the posts that already existed); the
+--   account_content_daily — author's posts/comments + parent's replies_received
+--   post_engagement       — per-post reply counts (insert new root posts seeded with this
+--                           batch's replies + update the posts that already existed); the
 --                           internal source only, as hivemind holds them on the other
---   network_vote_daily    — daily up/down/un/self counters
---   network_voter_daily   — distinct (day, voter) set for exact unique voters
 --   community stage       — this batch's created comments, for resolve_community_batch()
 WITH comment_ops AS MATERIALIZED (
     SELECT
@@ -1948,7 +2146,193 @@ batch_replies AS (
     ) agg
     JOIN hafd.accounts a ON a.name = agg.parent_author
 ),
-vote_ops AS MATERIALIZED (
+-- Insert new root posts, seeding reply_count with the replies that arrived in THIS batch
+-- (LEFT JOIN batch_replies). Seeding here — rather than leaving it to update_engagement —
+-- is what makes a post and its early replies land correctly when they share one (large,
+-- backfill) batch: data-modifying CTEs all see the pre-statement
+-- snapshot, so update_engagement below cannot see the rows insert_posts just added. ON CONFLICT
+-- DO NOTHING: is_create also fires on re-creation after a delete, but the PK row already
+-- exists, so the seed is dropped and update_engagement (which DOES see that pre-existing row)
+-- adds the batch's counts — counted once. A post created, deleted and created again within
+-- the batch has two creations here; DISTINCT ON keeps the first, so its post_day is the day it
+-- was first created, as it is when the re-creation lands in a later batch.
+insert_posts AS (
+    INSERT INTO haf_stats_backend.post_engagement (author_id, permlink, post_day, reply_count)
+    SELECT DISTINCT ON (c.author_id, c.permlink)
+        c.author_id, c.permlink, c.day, COALESCE(br.cnt, 0)
+    FROM classified c
+    LEFT JOIN batch_replies br
+        ON br.author_id = c.author_id AND br.permlink = c.permlink
+    WHERE c.is_create AND c.parent_author = ''
+      AND NOT _hivemind
+    ORDER BY c.author_id, c.permlink, c.id
+    ON CONFLICT (author_id, permlink) DO NOTHING
+    -- RETURNING yields only genuinely-inserted rows (ON CONFLICT skips re-creations),
+    -- i.e. this batch's new posts, so their creation-day gets total_posts refreshed.
+    RETURNING post_day
+),
+-- Add this batch's replies to posts that existed before the statement. Posts just inserted by
+-- insert_posts are invisible here (same snapshot), so they match no row and are not
+-- double-counted — their counts were already seeded above.
+update_engagement AS (
+    UPDATE haf_stats_backend.post_engagement pe
+    SET reply_count = pe.reply_count + br.cnt
+    FROM batch_replies br
+    WHERE pe.author_id = br.author_id
+      AND pe.permlink  = br.permlink
+      AND NOT _hivemind
+    -- The post's creation-day may be old; record it so its engagement period is re-rolled
+    -- by the boundary hook (the forward block-window refresh would never revisit it).
+    RETURNING pe.post_day
+),
+-- Stage every touched post creation-day (new posts + replied-to posts) for the boundary hook's
+-- refresh_engagement_touched(); process_content_votes stages the voted ones. A data-modifying
+-- CTE not read by the main statement still runs, so this executes even though
+-- account_content_daily below ignores it.
+stage_touched_engagement AS (
+    INSERT INTO haf_stats_backend.engagement_touched_days (day)
+    SELECT post_day FROM insert_posts
+    UNION
+    SELECT post_day FROM update_engagement
+    ON CONFLICT (day) DO NOTHING
+)
+-- GROUP BY collapses the content contributions (already keyed by account id) to one row per
+-- (account_id, day), so ON CONFLICT never hits a row twice.
+INSERT INTO haf_stats_backend.account_content_daily
+    (account_id, day, posts, comments, replies_received)
+SELECT
+    c.account_id,
+    c.day,
+    SUM(c.posts)::INT,
+    SUM(c.comments)::INT,
+    SUM(c.replies_received)::INT
+FROM contrib c
+GROUP BY c.account_id, c.day
+ON CONFLICT (account_id, day) DO UPDATE SET
+    posts            = account_content_daily.posts            + EXCLUDED.posts,
+    comments         = account_content_daily.comments         + EXCLUDED.comments,
+    replies_received = account_content_daily.replies_received + EXCLUDED.replies_received;
+
+-- Resolve the staged batch's communities and write comment_registry.community +
+-- account_community_daily. Must be a SEPARATE statement: the community of a reply whose
+-- parent was created just above is only knowable once that INSERT is visible. The hivemind
+-- source wrote account_community_daily above (hivemind_communities).
+IF NOT _hivemind THEN
+    PERFORM haf_stats_app.resolve_community_batch();
+END IF;
+
+-- The hivemind source writes no post_engagement, so the creation-days it would have staged come
+-- from hivemind instead (see "Rollup refresh" above).
+IF _hivemind THEN
+    PERFORM haf_stats_app.stage_engagement_days_from_hivemind();
+END IF;
+
+-- Refresh the get_network_content_volume and get_network_engagement rollups on a ~1200-block
+-- (~1h) boundary (content_refresh_window), as process_content_votes refreshes the
+-- get_network_vote_stats one. The content rollup keys on activity day = block day, so its
+-- block-window [_first_day, _last_day] refresh is exact. Engagement is different: its lifetime
+-- counts mutate posts by their (possibly old) creation-day, so it drives off the
+-- engagement_touched_days set staged above (and process_content_votes' days) rather than the
+-- block window - refresh_engagement_touched() ignores _first_day/_last_day and drains exactly
+-- the touched creation-days. An already-synced node can still run full refreshes with
+-- SELECT haf_stats_app.refresh_network_content_periods(<genesis day>, NULL) (and the
+-- refresh_network_vote_periods sibling / refresh_engagement_full()).
+SELECT w.first_day, w.last_day INTO _first_day, _last_day
+FROM haf_stats_app.content_refresh_window(_first_block, _last_block) AS w;
+IF _first_day IS NOT NULL THEN
+    -- During massive sync, recorded instead (see defer_rollup_refresh, db/deferred_rollup_refreshes.sql);
+    -- engagement_touched_days keeps every creation-day staged meanwhile for the deferred drain.
+    IF haf_stats_app.defer_rollup_refresh('process_content_stats', _first_day) THEN
+        -- Restates the periods that can no longer change, once a month of chain time, so the
+        -- presence sets do not keep a whole replay's rows until the deferred refresh.
+        PERFORM haf_stats_app.prune_content_presence(
+            _first_day, (SELECT created_at::DATE FROM hafd.blocks WHERE num = _first_block));
+    ELSE
+        -- Per-refresh timings: see report_processor_timing (db/process_block_range.sql).
+        _timed := current_setting('haf_stats.processor_timings', TRUE) = 'on';
+        IF _timed THEN _t := clock_timestamp(); END IF;
+        PERFORM haf_stats_app.refresh_network_content_periods(_first_day, _last_day);
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_network_content_periods', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
+
+        -- Engagement drain. Drains every boundary, same as the content refresh above and the
+        -- staging set is emptied each time, so a boundary only re-aggregates the creation-days actually
+        -- touched since the last drain. It re-aggregates by creation-day rather than block-day, so a
+        -- lifetime count on an old post refreshes that post's old period - the reason for the
+        -- engagement_touched_days staging. (A previous version deferred this during full-bucket
+        -- catch-up, but a bulk replay-then-serve flow - e.g. sync to head then run the API - never
+        -- produced the small LIVE batch that would trigger its drain, leaving the rollup permanently
+        -- empty. The massive-sync deferral above is drained by run_deferred_rollup_refreshes on the
+        -- first LIVE batch of any size and at install over a context past massive sync -- on the
+        -- hivemind source by that batch after its hivemind guard, below; a sync stopped while still in
+        -- massive sync (--stop-at-block) has to call it itself.)
+        IF _timed THEN _t := clock_timestamp(); END IF;
+        PERFORM haf_stats_app.refresh_engagement_touched();
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_engagement_touched', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
+
+        -- The author set's rows the refreshes above were the last to need.
+        PERFORM haf_stats_app.prune_content_presence(
+            _first_day, (SELECT created_at::DATE FROM hafd.blocks WHERE num = _first_block));
+    END IF;
+END IF;
+
+-- The engagement drain left recorded for after a hivemind check (see "Rollup refresh" above): this
+-- batch has passed wait_for_hivemind (normally at once since #123), so it runs it now, unless
+-- this batch defers its refreshes (massive sync).
+-- When the boundary refresh above ran, there is nothing left to drain and this only clears the record.
+IF _hivemind AND current_setting('haf_stats.defer_rollup_refreshes', TRUE) IS DISTINCT FROM 'on' THEN
+    PERFORM haf_stats_app.drain_deferred_engagement_refresh();
+END IF;
+
+END;
+$$;
+
+-- The batch's vote ops: ONE statement over its staged vote ops, each table written once.
+--   account_vote_daily     — voter's votes_cast + author's votes_received
+--   network_vote_daily     — daily up/down/un/self counters
+--   network_voter_daily    — distinct (day, voter) set for exact unique voters
+--   post_engagement_votes  — per-post vote counts; the internal source only, as hivemind holds
+--                            them on the other
+--   engagement_vote_touched_days — the creation-days of the posts whose count changed
+-- Then the get_network_vote_stats rollup's refresh on the 1200-block boundary.
+--
+-- It reads nothing process_content_stats writes in the same batch, so the two apply a batch in
+-- either order, or at once, and write the same rows. A vote counts toward post_engagement_votes
+-- when its post is a root post: one with a post_engagement row, or one the batch creates. The
+-- second it cannot read, as process_content_stats may not have inserted (or committed) the
+-- post's row yet, so it takes the posts the batch has a root comment op for: a key with no
+-- post_engagement row is no live root post, and a root comment op on a key that is no live root
+-- post creates it (the chain refuses one on a live reply). Those are the posts the batch inserts,
+-- the set the one statement counted votes on, whichever of their rows are visible. A voted post's
+-- creation-day is its row's, or the day of its first root comment op in the batch, which is the
+-- day process_content_stats gives the row it inserts: the same days, visible or not.
+--
+-- _batch_first is the first block of the batch _first_block.._last_block is the rest of, when
+-- an earlier delivery applied the votes of _batch_first.._first_block - 1 (processor_group_from,
+-- db/process_block_range.sql): a vote here on a post created there counts whether or not
+-- process_content_stats has committed that post's row, so the root comment ops are read from
+-- _batch_first on.
+DROP FUNCTION IF EXISTS haf_stats_app.process_content_votes;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_content_votes(
+    _first_block INT,
+    _last_block INT,
+    _batch_first INT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _hivemind CONSTANT BOOLEAN := haf_stats_app.content_source() = 'hivemind';
+    _first_day DATE;
+    _last_day DATE;
+    _timed BOOLEAN;
+    _t TIMESTAMPTZ;
+BEGIN
+
+PERFORM haf_stats_app.refuse_content_reprocess('process_content_votes', _first_block, _last_block);
+PERFORM haf_stats_app.prepare_batch_ops(COALESCE(_batch_first, _first_block), _last_block, ARRAY[0, 1]);
+
+WITH vote_ops AS MATERIALIZED (
     SELECT
         ov.body_value ->> 'voter'                                  AS voter,
         ov.body_value ->> 'author'                                 AS author,
@@ -1958,12 +2342,13 @@ vote_ops AS MATERIALIZED (
         ov.day
     FROM haf_stats_batch_ops ov
     WHERE ov.op_type_id = 0   -- hive::protocol::vote_operation
+      AND ov.block_num >= _first_block
 ),
--- post_engagement: this batch's votes per voted post (upvotes + downvotes; unvotes
+-- post_engagement_votes: this batch's votes per voted post (upvotes + downvotes; unvotes
 -- (weight=0) are retractions not engagement). Pre-aggregate to distinct (author, permlink)
 -- pairs first, then resolve author_id once per pair — O(distinct voted posts) not O(raw vote ops).
 batch_votes AS (
-    SELECT a.id AS author_id, agg.permlink, agg.cnt
+    SELECT agg.author, a.id AS author_id, agg.permlink, agg.cnt
     FROM (
         SELECT vo.author, vo.permlink, COUNT(*) AS cnt
         FROM vote_ops vo
@@ -1972,65 +2357,39 @@ batch_votes AS (
     ) agg
     JOIN hafd.accounts a ON a.name = agg.author
 ),
--- One row per post this batch replied to or voted on, so each post_engagement row is written
--- once below whichever of the two it got.
-batch_engagement AS (
-    SELECT e.author_id, e.permlink, SUM(e.replies) AS replies, SUM(e.votes) AS votes
-    FROM (
-        SELECT br.author_id, br.permlink, br.cnt AS replies, 0 AS votes FROM batch_replies br
-        UNION ALL
-        SELECT bv.author_id, bv.permlink, 0, bv.cnt FROM batch_votes bv
-    ) e
-    GROUP BY e.author_id, e.permlink
-),
--- Insert new root posts, seeding reply_count and vote_count with the replies and votes that
--- arrived in THIS batch (LEFT JOIN batch_engagement). Seeding here — rather than leaving it to
--- update_engagement — is what makes a post and its early replies and votes land correctly when
--- they share one (large, backfill) batch: data-modifying CTEs all see the pre-statement
--- snapshot, so update_engagement below cannot see the rows insert_posts just added. ON CONFLICT
--- DO NOTHING: is_create also fires on re-creation after a delete, but the PK row already
--- exists, so the seed is dropped and update_engagement (which DOES see that pre-existing row)
--- adds the batch's counts — counted once. A post created, deleted and created again within
--- the batch has two creations here; DISTINCT ON keeps the first, so its post_day is the day it
--- was first created, as it is when the re-creation lands in a later batch.
-insert_posts AS (
-    INSERT INTO haf_stats_backend.post_engagement (author_id, permlink, post_day, vote_count, reply_count)
-    SELECT DISTINCT ON (c.author_id, c.permlink)
-        c.author_id, c.permlink, c.day, COALESCE(be.votes, 0), COALESCE(be.replies, 0)
-    FROM classified c
-    LEFT JOIN batch_engagement be
-        ON be.author_id = c.author_id AND be.permlink = c.permlink
-    WHERE c.is_create AND c.parent_author = ''
+-- The day of each key's first root comment op in the batch (see the header).
+batch_roots AS (
+    SELECT DISTINCT ON (ov.body_value ->> 'author', ov.body_value ->> 'permlink')
+        ov.body_value ->> 'author'   AS author,
+        ov.body_value ->> 'permlink' AS permlink,
+        ov.day
+    FROM haf_stats_batch_ops ov
+    WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
+      AND ov.body_value ->> 'parent_author' = ''
       AND NOT _hivemind
-    ORDER BY c.author_id, c.permlink, c.id
-    ON CONFLICT (author_id, permlink) DO NOTHING
-    -- RETURNING yields only genuinely-inserted rows (ON CONFLICT skips re-creations),
-    -- i.e. this batch's new posts, so their creation-day gets total_posts refreshed.
-    RETURNING post_day
+    ORDER BY ov.body_value ->> 'author', ov.body_value ->> 'permlink', ov.op_id
 ),
--- Add this batch's replies and votes to posts that existed before the statement. Posts just
--- inserted by insert_posts are invisible here (same snapshot), so they match no row and are
--- not double-counted — their counts were already seeded above.
-update_engagement AS (
-    UPDATE haf_stats_backend.post_engagement pe
-    SET reply_count = pe.reply_count + be.replies,
-        vote_count  = pe.vote_count  + be.votes
-    FROM batch_engagement be
-    WHERE pe.author_id = be.author_id
-      AND pe.permlink  = be.permlink
-      AND NOT _hivemind
-    -- The post's creation-day may be old; record it so its engagement period is re-rolled
-    -- by the boundary hook (the forward block-window refresh would never revisit it).
-    RETURNING pe.post_day
+voted_posts AS (
+    SELECT bv.author_id, bv.permlink, bv.cnt, COALESCE(pe.post_day, br.day) AS post_day
+    FROM batch_votes bv
+    LEFT JOIN haf_stats_backend.post_engagement pe
+        ON pe.author_id = bv.author_id AND pe.permlink = bv.permlink
+    LEFT JOIN batch_roots br
+        ON br.author = bv.author AND br.permlink = bv.permlink
+    WHERE pe.author_id IS NOT NULL OR br.author IS NOT NULL
 ),
--- Stage every touched post creation-day (new posts + replied-to or voted posts) for the
--- boundary hook's refresh_engagement_touched(). A data-modifying CTE not read by the main
--- statement still runs, so this executes even though account_content_daily below ignores it.
+post_votes AS (
+    INSERT INTO haf_stats_backend.post_engagement_votes AS pv (author_id, permlink, vote_count)
+    SELECT vp.author_id, vp.permlink, vp.cnt
+    FROM voted_posts vp
+    ON CONFLICT (author_id, permlink) DO UPDATE SET
+        vote_count = pv.vote_count + EXCLUDED.vote_count
+),
+-- The post's creation-day may be old; record it so its engagement period is re-rolled by the
+-- boundary hook (the forward block-window refresh would never revisit it).
 stage_touched_engagement AS (
-    INSERT INTO haf_stats_backend.engagement_touched_days (day)
-    SELECT post_day FROM insert_posts
-    UNION
-    SELECT post_day FROM update_engagement
+    INSERT INTO haf_stats_backend.engagement_vote_touched_days (day)
+    SELECT DISTINCT vp.post_day FROM voted_posts vp
     ON CONFLICT (day) DO NOTHING
 ),
 -- Per-account: votes cast (voter) and votes received (author).
@@ -2087,121 +2446,37 @@ network_voters AS (
     WHERE vi.voter_id IS NOT NULL
     ON CONFLICT (day, voter_id) DO NOTHING
 )
--- The content and the vote columns of a row in one upsert: GROUP BY collapses the content
--- contributions (already keyed by account id) and the vote contributions (resolved here) to
--- one row per (account_id, day), so ON CONFLICT never hits a row twice.
-INSERT INTO haf_stats_backend.account_content_daily
-    (account_id, day, posts, comments, votes_cast, votes_received, replies_received)
+-- GROUP BY collapses the voter and author contributions to one row per (account_id, day), so
+-- ON CONFLICT never hits a row twice.
+INSERT INTO haf_stats_backend.account_vote_daily AS avd
+    (account_id, day, votes_cast, votes_received)
 SELECT
-    c.account_id,
-    c.day,
-    SUM(c.posts)::INT,
-    SUM(c.comments)::INT,
-    SUM(c.votes_cast)::INT,
-    SUM(c.votes_received)::INT,
-    SUM(c.replies_received)::INT
-FROM (
-    SELECT ct.account_id, ct.day, ct.posts, ct.comments, 0 AS votes_cast, 0 AS votes_received, ct.replies_received
-    FROM contrib ct
-    UNION ALL
-    SELECT a.id, vc.day, 0, 0, vc.votes_cast, vc.votes_received, 0
-    FROM vote_contrib vc
-    JOIN hafd.accounts a ON a.name = vc.account_name
-) c
-GROUP BY c.account_id, c.day
+    a.id,
+    vc.day,
+    SUM(vc.votes_cast)::INT,
+    SUM(vc.votes_received)::INT
+FROM vote_contrib vc
+JOIN hafd.accounts a ON a.name = vc.account_name
+GROUP BY a.id, vc.day
 ON CONFLICT (account_id, day) DO UPDATE SET
-    posts            = account_content_daily.posts            + EXCLUDED.posts,
-    comments         = account_content_daily.comments         + EXCLUDED.comments,
-    votes_cast       = account_content_daily.votes_cast       + EXCLUDED.votes_cast,
-    votes_received   = account_content_daily.votes_received   + EXCLUDED.votes_received,
-    replies_received = account_content_daily.replies_received + EXCLUDED.replies_received;
+    votes_cast     = avd.votes_cast     + EXCLUDED.votes_cast,
+    votes_received = avd.votes_received + EXCLUDED.votes_received;
 
--- Resolve the staged batch's communities and write comment_registry.community +
--- account_community_daily. Must be a SEPARATE statement: the community of a reply whose
--- parent was created just above is only knowable once that INSERT is visible. The hivemind
--- source wrote account_community_daily above (hivemind_communities).
-IF NOT _hivemind THEN
-    PERFORM haf_stats_app.resolve_community_batch();
-END IF;
-
--- The hivemind source writes no post_engagement, so the creation-days it would have staged come
--- from hivemind instead (see "Rollup refresh" above).
-IF _hivemind THEN
-    PERFORM haf_stats_app.stage_engagement_days_from_hivemind();
-END IF;
-
--- Refresh the get_network_vote_stats and get_network_content_volume rollups on a ~1200-block
--- (~1h) boundary. Recompute every day/week/month period that received data since the previous
--- refresh. A batch fires whenever it crosses a 1200-block bucket boundary, so every block
--- processed since the previous fire lies either in the bucket containing this batch's first
--- block (LIVE batches that did not cross a boundary accumulate there, and can spill into the
--- previous calendar day) or in this batch itself (a MASSIVE catch-up batch may span many
--- buckets); the lower bound reaches back to that bucket's start, ((_first_block - 1) / 1200)
--- * 1200, anchored on _first_block (not _last_block) so coverage stays correct even when a
--- firing batch spans several buckets after a skipped one. See process_active_users for the
--- full rationale. The vote and content rollups key on activity day = block day, so their
--- block-window [_first_day, _last_day] refresh is exact. Engagement is different: its lifetime
--- counts mutate posts by their (possibly old) creation-day, so it drives off the
--- engagement_touched_days set staged above rather than the block window - refresh_engagement_
--- touched() ignores _first_day/_last_day and drains exactly the touched creation-days. An
--- already-synced node can still run full refreshes with
--- SELECT haf_stats_app.refresh_network_vote_periods(<genesis day>, NULL) (and the
--- refresh_network_content_periods sibling / refresh_engagement_full()).
-IF (_last_block / 1200) <> ((_first_block - 1) / 1200) THEN
-    _refresh_lo_block := GREATEST(((_first_block - 1) / 1200) * 1200, 1);
-    SELECT created_at::DATE INTO _first_day FROM hafd.blocks WHERE num = _refresh_lo_block;
-    SELECT created_at::DATE INTO _last_day  FROM hafd.blocks WHERE num = _last_block;
-    -- _refresh_lo_block and _last_block are already-processed blocks, so their rows
-    -- normally exist. Guard the pathological case (a missing hafd.blocks row from a gap or
-    -- partial replay): a NULL _lo would make the refresh silently roll up nothing, so fall
-    -- back to this batch's own first block (always present) to keep the touched days covered.
-    IF _first_day IS NULL THEN
-        SELECT created_at::DATE INTO _first_day FROM hafd.blocks WHERE num = _first_block;
-    END IF;
-
-    -- During massive sync, recorded instead (see defer_rollup_refresh, db/deferred_rollup_refreshes.sql);
-    -- engagement_touched_days keeps every creation-day staged meanwhile for the deferred drain.
-    IF haf_stats_app.defer_rollup_refresh('process_content_stats', _first_day) THEN
-        -- Restates the periods that can no longer change, once a month of chain time, so the
-        -- presence sets do not keep a whole replay's rows until the deferred refresh.
-        PERFORM haf_stats_app.prune_content_presence(
-            _first_day, (SELECT created_at::DATE FROM hafd.blocks WHERE num = _first_block));
-    ELSE
+-- The get_network_vote_stats rollup, as process_content_stats_range refreshes the content one:
+-- on the batch's own record, so the two never write the same deferred_rollup_refreshes row.
+SELECT w.first_day, w.last_day INTO _first_day, _last_day
+FROM haf_stats_app.content_refresh_window(_first_block, _last_block) AS w;
+IF _first_day IS NOT NULL THEN
+    IF NOT haf_stats_app.defer_rollup_refresh('process_content_votes', _first_day) THEN
         -- Per-refresh timings: see report_processor_timing (db/process_block_range.sql).
         _timed := current_setting('haf_stats.processor_timings', TRUE) = 'on';
         IF _timed THEN _t := clock_timestamp(); END IF;
         PERFORM haf_stats_app.refresh_network_vote_periods(_first_day, _last_day);
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_network_vote_periods', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
-        PERFORM haf_stats_app.refresh_network_content_periods(_first_day, _last_day);
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_network_content_periods', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
-
-        -- Engagement drain. Drains every boundary, same as the vote/content refreshes above and the
-        -- staging set is emptied each time, so a boundary only re-aggregates the creation-days actually
-        -- touched since the last drain. It re-aggregates by creation-day rather than block-day, so a
-        -- lifetime count on an old post refreshes that post's old period - the reason for the
-        -- engagement_touched_days staging. (A previous version deferred this during full-bucket
-        -- catch-up, but a bulk replay-then-serve flow - e.g. sync to head then run the API - never
-        -- produced the small LIVE batch that would trigger its drain, leaving the rollup permanently
-        -- empty. The massive-sync deferral above is drained by run_deferred_rollup_refreshes on the
-        -- first LIVE batch of any size and at install over a context past massive sync -- on the
-        -- hivemind source by that batch after its hivemind guard, below; a sync stopped while still in
-        -- massive sync (--stop-at-block) has to call it itself.)
-        IF _timed THEN _t := clock_timestamp(); END IF;
-        PERFORM haf_stats_app.refresh_engagement_touched();
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_engagement_touched', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
-
-        -- The presence sets' rows the refreshes above were the last to need.
-        PERFORM haf_stats_app.prune_content_presence(
-            _first_day, (SELECT created_at::DATE FROM hafd.blocks WHERE num = _first_block));
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('refresh_network_vote_periods', _first_block, _last_block, _t, '{}', 'process_content_votes'); END IF;
     END IF;
-END IF;
-
--- The engagement drain left recorded for after a hivemind check (see "Rollup refresh" above): this
--- batch has passed wait_for_hivemind (normally at once since #123), so it runs it now, unless
--- this batch defers its refreshes (massive sync).
--- When the boundary refresh above ran, there is nothing left to drain and this only clears the record.
-IF _hivemind AND current_setting('haf_stats.defer_rollup_refreshes', TRUE) IS DISTINCT FROM 'on' THEN
-    PERFORM haf_stats_app.drain_deferred_engagement_refresh();
+    -- During massive sync this restates the periods that can no longer change, once a month of
+    -- chain time, so the voter set does not keep a whole replay's rows until the deferred refresh.
+    PERFORM haf_stats_app.prune_vote_presence(_first_day);
 END IF;
 
 END;
@@ -2224,10 +2499,10 @@ DROP FUNCTION IF EXISTS haf_stats_app.process_content_volume_backfill(INT, INT);
 -- It writes the three network content-volume outputs — comment_registry,
 -- network_content_daily, network_author_daily — plus the CONTENT columns of
 -- account_content_daily (posts, comments, replies_received), all from the one shared
--- `classified` CTE. It writes nothing else: no votes_cast/votes_received (a separate
--- vote scan the script preserves — see below), no post_engagement, no boundary rollup
--- refresh. process_content_stats cannot be reused for a rebuild because its shared scan
--- also feeds votes/engagement and re-running it would re-double them.
+-- `classified` CTE. It writes nothing else: no vote counts (account_vote_daily, from
+-- process_content_votes' scan, which the script leaves alone), no post_engagement, no boundary
+-- rollup refresh. process_content_stats cannot be reused for a rebuild because its scan also
+-- feeds engagement and re-running it would re-double it.
 --
 -- account_content_daily's content columns were added here to repair a stale over-report
 -- (issue: account posts counted raw comment ops, incl. edits, before the create/edit
@@ -2243,8 +2518,8 @@ DROP FUNCTION IF EXISTS haf_stats_app.process_content_volume_backfill(INT, INT);
 -- over the same blocks and fails CI on any drift.
 --
 -- Used by scripts/rebuild_content_volume.sh, which TRUNCATEs the three network tables
--- and ZEROES account_content_daily's content columns (it cannot TRUNCATE that table —
--- votes_cast/votes_received come from a scan this path does not reproduce), then calls
+-- and ZEROES account_content_daily's content columns (then deletes the rows left all
+-- zero), then calls
 -- this for ascending, non-overlapping batches from block 1. All the counters stay
 -- additive (a calendar day spans many batches); that is correct as long as the rebuild
 -- starts from a truncated/zeroed slate and never reprocesses a block range. The script
@@ -2519,9 +2794,7 @@ contrib AS (
     JOIN hafd.accounts a ON a.name = r.parent_author
 ),
 -- Data-modifying CTE, unreferenced by the terminal INSERT below, so (like registry_add/
--- remove and network_counts) it executes exactly once. The INSERT column list omits
--- votes_cast/votes_received: on conflict they are left untouched (preserved), and a
--- genuinely new row takes the table default 0. GROUP BY collapses the two contrib
+-- remove and network_counts) it executes exactly once. GROUP BY collapses the two contrib
 -- branches into one row per (account_id, day) so ON CONFLICT never hits a row twice.
 account_content_upsert AS (
     INSERT INTO haf_stats_backend.account_content_daily

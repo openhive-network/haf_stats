@@ -38,13 +38,20 @@ SET LOCAL lock_timeout = '60s';
 --
 -- account_content_daily is deliberately NOT fingerprinted here: process_content_volume now
 -- rebuilds its content columns (posts/comments/replies_received) too, so it is an EXPECTED
--- write. Its correctness — content reproduced, votes preserved — is asserted separately
--- below (see _live_account snapshot + the account drift checks).
+-- write. Its correctness — content reproduced — is asserted separately below (see
+-- _live_account snapshot + the account drift checks); the vote counts' table,
+-- account_vote_daily, is fingerprinted here.
 CREATE OR REPLACE FUNCTION pg_temp.sibling_fingerprint()
 RETURNS TEXT LANGUAGE sql STABLE AS $fn$
     SELECT concat_ws('|',
         (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
            FROM haf_stats_backend.post_engagement t),
+        (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
+           FROM haf_stats_backend.post_engagement_votes t),
+        (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
+           FROM haf_stats_backend.account_vote_daily t),
+        (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
+           FROM haf_stats_backend.engagement_vote_touched_days t),
         (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
            FROM haf_stats_backend.network_vote_daily t),
         (SELECT md5(COALESCE(string_agg(t::TEXT, E'\n' ORDER BY t::TEXT), ''))
@@ -110,10 +117,9 @@ BEGIN
         SELECT * FROM haf_stats_backend.network_author_daily;
     CREATE TEMP TABLE _live_registry ON COMMIT DROP AS
         SELECT * FROM haf_stats_backend.comment_registry;
-    -- All columns, so the post-rebuild comparison proves BOTH that the content columns are
-    -- reproduced AND that votes_cast/votes_received survive the zero+rebuild untouched.
+    -- All columns, so the post-rebuild comparison proves the content columns are reproduced.
     CREATE TEMP TABLE _live_account ON COMMIT DROP AS
-        SELECT account_id, day, posts, comments, votes_cast, votes_received, replies_received
+        SELECT account_id, day, posts, comments, replies_received
         FROM haf_stats_backend.account_content_daily;
     -- The community dimension (#47) is written by the same shared classified rows, so it is
     -- subject to the identical drift risk and is rebuilt (not preserved) by this path.
@@ -124,13 +130,11 @@ BEGIN
     -- exists to repair). The zeroing below must wipe it and the additive replay must restore
     -- the snapshot exactly: this proves the rebuild REPLACES pre-existing content rather than
     -- adding to it, so an over-reported deployment is genuinely repaired, not just reproduced.
-    -- Votes are left alone so their preservation is still verified against the untouched snapshot.
     UPDATE haf_stats_backend.account_content_daily
        SET posts = posts * 2 + 13, comments = comments * 2 + 13, replies_received = replies_received * 2 + 13;
 
     -- Rebuild via the content-only path, exactly as rebuild_content_volume.sh does: clear
-    -- the three network tables and zero account_content_daily's content columns (votes are
-    -- preserved, not truncated), then replay ascending non-overlapping batches from block 1
+    -- the three network tables and zero account_content_daily's content columns, then replay ascending non-overlapping batches from block 1
     -- (comment_registry carries create/edit state across batches).
     TRUNCATE haf_stats_backend.network_content_daily;
     TRUNCATE haf_stats_backend.network_author_daily;
@@ -229,21 +233,20 @@ BEGIN
     -- live processor IS the current creates-only code, so the rebuild reproduces the content
     -- columns exactly (the same classified/registry guarantee that makes network_content_daily
     -- byte-identical), the injected over-report is wiped by the zeroing and replaced (proving
-    -- repair, not just reproduction), and the vote columns — never corrupted — must be
-    -- untouched. A differing, missing, or extra row all register. This comparison runs BEFORE
+    -- repair, not just reproduction). A differing, missing, or extra row all register. This comparison runs BEFORE
     -- the script's dead-row DELETE (exercised separately below), so an unexpected all-zero row
     -- the rebuild might produce surfaces as drift here instead of being silently swept.
     SELECT COUNT(*) INTO _account_diff FROM (
-        (SELECT account_id, day, posts, comments, votes_cast, votes_received, replies_received
+        (SELECT account_id, day, posts, comments, replies_received
            FROM haf_stats_backend.account_content_daily
          EXCEPT
-         SELECT account_id, day, posts, comments, votes_cast, votes_received, replies_received
+         SELECT account_id, day, posts, comments, replies_received
            FROM _live_account)
         UNION ALL
-        (SELECT account_id, day, posts, comments, votes_cast, votes_received, replies_received
+        (SELECT account_id, day, posts, comments, replies_received
            FROM _live_account
          EXCEPT
-         SELECT account_id, day, posts, comments, votes_cast, votes_received, replies_received
+         SELECT account_id, day, posts, comments, replies_received
            FROM haf_stats_backend.account_content_daily)
     ) x;
 
@@ -263,7 +266,7 @@ BEGIN
     INTO _acct_posts_delta, _acct_comments_delta, _acct_replies_gap;
 
     IF _account_diff <> 0 OR _acct_posts_delta <> 0 OR _acct_comments_delta <> 0 OR _acct_replies_gap > 0 THEN
-        RAISE EXCEPTION 'account_content_daily rebuild drift: % row(s) differ from the live snapshot (content not reproduced or votes not preserved); SUM(posts)-network=%, SUM(comments)-network=%, SUM(replies_received)-network.comments=% (must be <= 0). process_content_volume account path has diverged from process_content_stats.',
+        RAISE EXCEPTION 'account_content_daily rebuild drift: % row(s) differ from the live snapshot (content not reproduced); SUM(posts)-network=%, SUM(comments)-network=%, SUM(replies_received)-network.comments=% (must be <= 0). process_content_volume account path has diverged from process_content_stats.',
             _account_diff, _acct_posts_delta, _acct_comments_delta, _acct_replies_gap;
     END IF;
 
@@ -273,8 +276,7 @@ BEGIN
     -- ever added and the DELETE predicate is not updated to match, a row non-zero only in that
     -- new column matches this predicate and is removed → _dead_deleted > 0 → CI fails here.
     DELETE FROM haf_stats_backend.account_content_daily
-     WHERE posts = 0 AND comments = 0 AND replies_received = 0
-       AND votes_cast = 0 AND votes_received = 0;
+     WHERE posts = 0 AND comments = 0 AND replies_received = 0;
     GET DIAGNOSTICS _dead_deleted = ROW_COUNT;
     IF _dead_deleted <> 0 THEN
         RAISE EXCEPTION 'content_volume dead-row DELETE removed % account_content_daily row(s); the live processor never writes all-zero rows, so the predicate in rebuild_content_volume.sh is too broad (a metric column it does not account for?).',

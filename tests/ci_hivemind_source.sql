@@ -154,8 +154,11 @@ AS $fn$
     DELETE FROM haf_stats_backend.account_content_daily WHERE account_id BETWEEN 47001 AND 47010;
     DELETE FROM haf_stats_backend.account_community_daily WHERE account_id BETWEEN 47001 AND 47010;
     DELETE FROM haf_stats_backend.comment_registry WHERE author_id BETWEEN 47001 AND 47010;
+    DELETE FROM haf_stats_backend.account_vote_daily WHERE account_id BETWEEN 47001 AND 47010;
     DELETE FROM haf_stats_backend.post_engagement WHERE author_id BETWEEN 47001 AND 47010;
+    DELETE FROM haf_stats_backend.post_engagement_votes WHERE author_id BETWEEN 47001 AND 47010;
     DELETE FROM haf_stats_backend.engagement_touched_days;
+    DELETE FROM haf_stats_backend.engagement_vote_touched_days;
     DELETE FROM haf_stats_backend.engagement_period_counts WHERE period >= DATE '2019-09-30';
     DELETE FROM haf_stats_backend.author_cohort_members WHERE account_id BETWEEN 47001 AND 47010;
 $fn$;
@@ -195,7 +198,10 @@ BEGIN
     SELECT _source, 'account_community_daily', t::TEXT FROM haf_stats_backend.account_community_daily t
     WHERE t.account_id BETWEEN 47001 AND 47010
     UNION ALL
-    SELECT _source, 'engagement_touched_days', t::TEXT FROM haf_stats_backend.engagement_touched_days t
+    -- The internal source stages the voted posts' days apart (process_content_votes).
+    SELECT _source, 'engagement_touched_days', t.day::TEXT
+    FROM (SELECT day FROM haf_stats_backend.engagement_touched_days
+          UNION SELECT day FROM haf_stats_backend.engagement_vote_touched_days) t
     UNION ALL
     SELECT _source, 'author_cohort_members', t::TEXT FROM haf_stats_backend.author_cohort_members t
     WHERE t.account_id BETWEEN 47001 AND 47010;
@@ -214,6 +220,8 @@ SELECT pg_temp.ci_capture('internal');
 -- Kept for the upgrade check below.
 CREATE TEMP TABLE ci_internal_post_engagement AS
 SELECT * FROM haf_stats_backend.post_engagement WHERE author_id BETWEEN 47001 AND 47010;
+CREATE TEMP TABLE ci_internal_post_engagement_votes AS
+SELECT * FROM haf_stats_backend.post_engagement_votes WHERE author_id BETWEEN 47001 AND 47010;
 
 INSERT INTO haf_stats_app.content_source_config (source) VALUES ('hivemind');
 SELECT pg_temp.ci_reset_content();
@@ -271,8 +279,9 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM ci_internal_post_engagement) THEN
         RAISE EXCEPTION 'hivemind source: the internal run wrote no post_engagement row; the check below would prove nothing';
     END IF;
-    IF EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement WHERE author_id BETWEEN 47001 AND 47010) THEN
-        RAISE EXCEPTION 'hivemind source: post_engagement has rows after a hivemind-sourced run; it must stay empty';
+    IF EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement WHERE author_id BETWEEN 47001 AND 47010)
+       OR EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement_votes WHERE author_id BETWEEN 47001 AND 47010) THEN
+        RAISE EXCEPTION 'hivemind source: post_engagement or post_engagement_votes has rows after a hivemind-sourced run; they must stay empty';
     END IF;
 
     RAISE NOTICE 'hivemind source: % output rows identical to the internal source (content volume, account content, community activity, author cohorts, engagement rollup); comment_registry and post_engagement untouched',
@@ -285,6 +294,7 @@ $equal$;
 -- internal source, and while hivemind is not usable, it is left alone. The rollup is spoiled
 -- first, so a rebuild that never ran fails.
 INSERT INTO haf_stats_backend.post_engagement SELECT * FROM ci_internal_post_engagement;
+INSERT INTO haf_stats_backend.post_engagement_votes SELECT * FROM ci_internal_post_engagement_votes;
 UPDATE haf_stats_backend.engagement_period_counts SET sum_votes = -1 WHERE period >= DATE '2019-09-30';
 
 DO $retire$
@@ -311,9 +321,13 @@ BEGIN
     END IF;
     UPDATE hafd.contexts SET current_block_num = 37500045 WHERE name = 'hivemind_app';
 
+    IF NOT EXISTS (SELECT 1 FROM ci_internal_post_engagement_votes) THEN
+        RAISE EXCEPTION 'hivemind source: the internal run wrote no post_engagement_votes row; the check below would prove nothing';
+    END IF;
     PERFORM haf_stats_app.retire_post_engagement();
-    IF EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement) THEN
-        RAISE EXCEPTION 'hivemind source: retire_post_engagement left post_engagement rows on the hivemind source';
+    IF EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement)
+       OR EXISTS (SELECT 1 FROM haf_stats_backend.post_engagement_votes) THEN
+        RAISE EXCEPTION 'hivemind source: retire_post_engagement left post_engagement or post_engagement_votes rows on the hivemind source';
     END IF;
 
     SELECT string_agg(format('%s: %s', d.side, d.row_text), ', ' ORDER BY d.side, d.row_text) INTO _diff

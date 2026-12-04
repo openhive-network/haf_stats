@@ -888,11 +888,11 @@ stops instead of proceeding ([#75](https://gitlab.syncad.com/hive/haf_stats/-/is
 connections the massive sync spreads each batch over. With `1` every batch runs in one
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
-batch's processors run in twelve groups (`haf_stats_app.processor_groups()`, described in
+batch's processors run in thirteen groups (`haf_stats_app.processor_groups()`, described in
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
-logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than twelve
-adds nothing, because there are twelve groups. Staging the next batch takes up to eight more
+logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than thirteen
+adds nothing, because there are thirteen groups. Staging the next batch takes up to eight more
 connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
@@ -926,20 +926,44 @@ financial, content and network on one connection. Two shards of one group never 
 connection while another connection has none of that group. With more shards than connections
 the extra ones spread one per connection. Among the connections that allows, a group goes to the
 one whose groups add up to the least time so far. So a batch's groups take about the longest
-group, or the twelve groups' total divided by the parallelism, whichever is more. The exception
+group, or the thirteen groups' total divided by the parallelism, whichever is more. The exception
 is a parallelism equal to the shard count, where every connection must hold one shard of each
-sharded group. With the past-55M times (content 3.7 s, financial 1.7 s, network and each
-custom_json shard 1.6 s, and the users group's 5 s in four shards) that total is about 18 s. At a
-parallelism of 4, content's connection also runs a custom_json and a users shard, about 6.5 s. It
-takes a parallelism of 5 to bring the groups near 4.5 s, and 6 or more to leave the content
-group, still one group, as what bounds them. The phases line logs each connection's groups
-(`connections`).
+sharded group. With the past-55M times (financial 1.7 s, network and each custom_json shard
+1.6 s, the users group's 5 s in four shards, and content's 3.7 s split as below into votes about
+2 s and content about 1.8 s) that total is about 18 s. At a parallelism of 4 a connection runs a
+custom_json and a users shard beside votes or content, about 4.75 s. A parallelism of 5 brings
+the groups near 4.5 s, 6 near 3.25 s, 7 near 3 s, and 8 or more below 3 s (about 2.75 s: votes,
+financial and content each on a connection of its own, a users and a custom_json shard together
+on four). The phases line logs each connection's groups (`connections`).
 
-The content group is not sharded. Its comment scan decides create or edit from each comment's
-`comment_registry` row, and a reply's community from its parent's row, so a shard would read
-rows another shard writes in the same batch; and most of its tables take writes derived from
-more than one account per op (a reply's author and its parent's, a vote's voter and author) or
-are counters per day. Splitting it needs its tables or the groups' snapshots changed first.
+The vote side of the content processor is a group of its own, `votes`
+([#188](https://gitlab.syncad.com/hive/haf_stats/-/issues/188)): `process_content_votes` writes the
+vote counts into tables only it writes, `account_vote_daily` (votes cast and received, per account
+and day), `post_engagement_votes` (each root post's vote count) and
+`engagement_vote_touched_days`, beside `network_vote_daily` and `network_voter_daily`. The
+`content` group keeps the comment side. Before, one statement wrote both into
+`account_content_daily` and `post_engagement`, and two groups upserting the same rows at once would
+wait on each other's row locks until commit, or deadlock. `get_account_content_stats` adds the two
+account tables up per period, and the engagement refresh joins the vote counts to
+`post_engagement`, so the endpoints return what they did. A vote counts toward a post when the
+post has a `post_engagement` row or the batch has a root comment op for it. That is the set the
+one statement counted, whether or not `content` has committed the batch's new posts yet, so the
+votes group needs nothing `content` writes in the same batch. The single-session path runs
+`votes` before `content`, so content's engagement refresh reads the batch's vote counts. On blocks
+3M-5M of CI's sync the vote side took 44.6 s of the 81.8 s the two took apart (37.2 s of it
+content_stats), and the content group's total over 1-5M fell from 86.1 s to 52.4 s, with votes at
+49.7 s beside it. Past 55M it has not been measured yet.
+
+An install over a database synced before this moves the vote counts once: every non-zero
+`votes_cast`/`votes_received` of `account_content_daily` into `account_vote_daily` and every non-zero
+`post_engagement.vote_count` into `post_engagement_votes`, deletes the `account_content_daily` rows
+that held only votes, and drops the three columns, all in one transaction. On a fully synced
+node that copies and deletes most of `account_content_daily`'s rows (most account-days hold only
+votes), so expect the install to take minutes there.
+
+The comment side is still one group. Its comment scan decides create or edit from each comment's
+`comment_registry` row, and a reply's community from its parent's row, so a shard would read rows
+another shard writes in the same batch.
 
 From about block 57M, where most operations are custom_json, the
 custom_json group was the slowest: on steem-20 at 60M its batch took 14.5 s, against 12.7 s of
@@ -1671,7 +1695,7 @@ that block; a post's replies are the direct replies under any of its root creati
 included; its votes are, per `hive_votes` row, `1 + num_changes`, less one where the vote now
 stands at 0%. The batch stages the touched days from hivemind too (the root posts it created,
 replied to or voted on). The post set, the post days and the reply counts are exactly
-`post_engagement`'s. The vote count is not: `post_engagement` counts vote ops with a non-zero
+`post_engagement`'s. The vote count is not: `post_engagement_votes` counts vote ops with a non-zero
 weight, and hivemind keeps no per-op history, so a voter who unvoted and voted again counts each
 unvote here. Measured on steem-20 against its `post_engagement` (posts / votes / replies / posts
 with no vote / posts with no reply):
@@ -1695,7 +1719,7 @@ each batch no longer writes `post_engagement`.
 
 An install over a hivemind-sourced deployment that still holds `post_engagement` (one upgraded
 from a release that wrote it, or switched by `rebuild_content_volume.sh`) rebuilds the rollup from
-hivemind and then empties the table, in one transaction, and reports the all-time totals before
+hivemind and then empties it and `post_engagement_votes`, in one transaction, and reports the all-time totals before
 and after (`retire_post_engagement`, step 7c). An internal-source deployment keeps it. Switching
 from hivemind back to internal leaves `post_engagement` without the posts created before the
 switch, so their later votes and replies are not counted; replay to have them.

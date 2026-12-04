@@ -1,4 +1,4 @@
--- process_account_cohorts' activity update and process_content_stats_range's network_voter_daily
+-- process_account_cohorts' activity update and process_content_votes' network_voter_daily
 -- insert, run for real over one synthetic batch and compared with the statements they replaced,
 -- which are kept below verbatim as the reference.
 --
@@ -191,7 +191,7 @@ BEGIN
     ) vo
     JOIN hafd.accounts a ON a.name = vo.voter;
 
-    PERFORM haf_stats_app.process_content_stats_range(9601, 9603, FALSE);
+    PERFORM haf_stats_app.process_content_votes(9601, 9603);
 
     SELECT string_agg(format('%s:%s', day, voter_id), ',' ORDER BY day, voter_id)
     INTO _old
