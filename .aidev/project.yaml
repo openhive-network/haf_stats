@@ -157,5 +157,60 @@ verification:
     stack: false
     artifacts: ["test-results/coverage/"]
 
+# The images every promote to aidev/integration publishes (aidev#14188), in the repositories
+# .gitlab-ci.yml's docker-build and rewriter build jobs push to, tagged :<first 8 hex of the
+# commit> as CI_COMMIT_SHORT_SHA is, so `aidev stack rebuild` and a perf run resolve the tip.
+# Neither declares a build arg naming the commit, so each declares `inputs` (aidev#20699): a
+# promote that changes none of them re-tags the previous build's digest instead of building.
+# `inputs` are what each Dockerfile COPYs, plus .dockerignore, which decides what those COPYs
+# see; the Dockerfile itself always counts. Neither image has a submodule.
+#   - haf_stats: CI passes GIT_HASH=$CI_COMMIT_SHORT_SHA and the Dockerfile bakes it into
+#     db/version.sql, a per-commit value `inputs` refuses. This build leaves it unset (baked
+#     `unspecified`) and stamps HAF_STATS_GIT_HASH into the image's environment instead, which
+#     install_app records in its place (scripts/common.sh, image_git_hash), so GET /version
+#     reports the tag's commit on a re-tagged image too. The stamp also sets the
+#     org.opencontainers.image.revision label to that commit.
+#   - postgrest-rewriter: CI's GIT_COMMIT_SHA and BUILD_TIME (job start) feed only labels and
+#     are per-commit, so they are left at the Dockerfile's empty defaults: the publish sets
+#     org.opencontainers.image.revision to the commit it built at, and image.created stays
+#     empty. GIT_LAST_LOG_MESSAGE (CI's commit title) has no publish variable and keeps its
+#     default as well.
+# While CI still builds, both push :<sha8> for the same commit and AIDEV's push replaces CI's
+# (their dev.aidev.publish.* labels differ); steem-20 runs pin by digest, so a pin taken
+# before is unaffected. Only `integration` moves: `latest` and `develop` stay CI's tag
+# publish, and there is no stable branch to give a `stable` channel.
+publish:
+  images:
+    - name: haf_stats
+      repository: registry.gitlab.syncad.com/hive/haf_stats
+      dockerfile: Dockerfile
+      context: .
+      inputs:
+        - db
+        - endpoints
+        - scripts
+        - docker/docker_entrypoint.sh
+        - docker/block-processing-healthcheck.sh
+        - docker/block-processing-healthcheck.sql
+        - .dockerignore
+      stamp_env:
+        HAF_STATS_GIT_HASH: "${AIDEV_COMMIT_SHORT_SHA}"
+    - name: postgrest-rewriter
+      repository: registry.gitlab.syncad.com/hive/haf_stats/postgrest-rewriter
+      dockerfile: Dockerfile.rewriter
+      context: .
+      args:
+        GIT_CURRENT_BRANCH: "${AIDEV_COMMIT_BRANCH}"
+      inputs:
+        - docker/haf_stats_nginx.conf.template
+        - docker/rewriter_entrypoint.sh
+        - endpoints/rewrite_rules.conf
+        - endpoints/rpc_arguments.lua
+        - .dockerignore
+  channels:
+    integration: integration
+  # aidev-bot's registry login: AIDEV_PROJECT_SECRET_PUBLISH_HIVE_REGISTRY_REGISTRY_USER/_TOKEN.
+  credentials: hive-registry
+
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
