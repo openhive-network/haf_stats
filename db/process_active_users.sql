@@ -327,12 +327,21 @@ $$;
 --  * Planner pins mirror process_account_vesting_stats: raised collapse limits for the
 --    long CTE chain, jit off (short index-driven statements), bitmapscan off so the
 --    operations PK range-scan is preferred over a bitmap heap scan.
+--
+--  * _shard, when given, is a shard of the users processor group (users_shards(),
+--    db/process_block_range.sql): only the accounts whose id is _shard modulo the number of
+--    shards get active_users_daily rows. active_user_ops_daily counts each operation once
+--    however many shards its signers are in, so shard 0 alone counts the whole batch, and the
+--    last shard alone refreshes the rollups that read every shard's rows (or records the
+--    deferred refresh): no two shards upsert the same (day, op_class) or refresh row. NULL is
+--    the whole batch, every step.
 -- ---------------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS haf_stats_app.process_active_users;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_active_users(
     _first_block INT,
-    _last_block INT
+    _last_block INT,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -347,6 +356,7 @@ DECLARE
     _refresh_lo_block INT;
     _timed BOOLEAN;
     _t TIMESTAMPTZ;
+    _shards CONSTANT INT := cardinality(haf_stats_app.users_shards());
 BEGIN
 
     PERFORM haf_stats_app.prepare_batch_authored_ops(_first_block, _last_block);
@@ -361,10 +371,12 @@ BEGIN
         SELECT day, op_class, account_id, COUNT(*) AS ops
         FROM haf_stats_batch_authored_ops
         WHERE op_class IS NOT NULL
+          AND (_shard IS NULL OR account_id % _shards = _shard)
         GROUP BY day, op_class, account_id
         UNION ALL
         SELECT day, -1::SMALLINT, account_id, COUNT(*)
         FROM haf_stats_batch_authored_ops
+        WHERE _shard IS NULL OR account_id % _shards = _shard
         GROUP BY day, account_id
     ),
     -- ops is additive (DO UPDATE adds), so this table is now reprocess-sensitive:
@@ -386,10 +398,11 @@ BEGIN
     -- hashint8 XOR-folds the two halves, so a 10k-block batch's ids collapse onto ~50 per
     -- hash value and a HashAggregate over them runs for minutes. DISTINCT ON is
     -- always a Unique over sorted input, here the temp table's primary key, which leads
-    -- with op_id.
+    -- with op_id. Empty, never scanned, in every shard but the first.
     batch_op AS MATERIALIZED (
         SELECT DISTINCT ON (op_id) day, op_class, op_id
         FROM haf_stats_batch_authored_ops
+        WHERE _shard IS NULL OR _shard = 0
         ORDER BY op_id
     ),
     -- Operation volume per class plus the -1 ALL rollup.
@@ -424,7 +437,7 @@ BEGIN
 -- from the membership/counter tables. A one-time full refresh remains available via
 -- SELECT haf_stats_app.refresh_active_users_periods(<genesis day>, NULL), restating from the
 -- first day active_users_daily still holds (db/daily_retention.sql).
-IF (_last_block / 1200) <> ((_first_block - 1) / 1200) THEN
+IF (_last_block / 1200) <> ((_first_block - 1) / 1200) AND (_shard IS NULL OR _shard = _shards - 1) THEN
     _refresh_lo_block := GREATEST(((_first_block - 1) / 1200) * 1200, 1);
     SELECT created_at::DATE INTO _first_day FROM hafd.blocks WHERE num = _refresh_lo_block;
     SELECT created_at::DATE INTO _last_day  FROM hafd.blocks WHERE num = _last_block;

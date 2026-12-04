@@ -58,8 +58,8 @@ function haf_stats_app.prepare_batch_exact_rc(_first_block integer, _last_block 
 function haf_stats_app.prepare_batch_ops(_first_block integer, _last_block integer, _op_types integer[]) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_community_batch_stage() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_rollup_refreshes(_massive boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.process_account_cohorts(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.process_active_users(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_account_cohorts(_first_block integer, _last_block integer, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_active_users(_first_block integer, _last_block integer, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_block_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_blocks(IN _block_range hive.blocks_range) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_community_registry(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -137,6 +137,7 @@ function haf_stats_app.top_accounts_window(_from date, _to date, _now date, OUT 
 function haf_stats_app.top_accounts_window_retained(_from date, _to date, _now date, _kept_from date, OUT lead_from date, OUT lead_to date, OUT trail_from date, OUT trail_to date, OUT mm_from date, OUT mm_to date) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.try_jsonb(_txt text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.upgrade_daily_retention(IN _commit boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.users_shards() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.wait_for_hivemind(_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_endpoints.get_account_community_activity(account text, from_date text, to_date text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_endpoints.get_account_content_stats(account text, from_date text, to_date text, granularity text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE

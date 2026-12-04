@@ -89,8 +89,11 @@ class FakeDb:
         stage_chains: list[list[list[str]]] | None = None,
         step_delays: dict[str, float] | None = None,
         ops_source: str = "own",
+        groups: list[str] | None = None,
     ) -> None:
         self.massive = massive
+        # What processor_groups() returns.
+        self.groups = list(GROUPS) if groups is None else groups
         # What shared_batch_ops_source reports for a range staged complete.
         self.ops_source = ops_source
         self.stage_chains = STAGE_CHAINS if stage_chains is None else stage_chains
@@ -113,7 +116,7 @@ class FakeDb:
         self.step_delays = step_delays or {}
         self.fail_session_lock = fail_session_lock
         # What finish_parallel_range returns: each group's seconds from its progress row.
-        self.group_seconds = dict.fromkeys(GROUPS, 0.0) if group_seconds is None else group_seconds
+        self.group_seconds = dict.fromkeys(self.groups, 0.0) if group_seconds is None else group_seconds
         self.fail_group = fail_group
         self.fail_stage = fail_stage
         # Only the staging of ranges from this block on fails; their barrier_stage_steps wait on
@@ -156,7 +159,7 @@ class FakeCursor:
             self.conn.db.record(self.conn.name, "begin")
             self.row = (db.massive,)
         elif "processor_groups(), haf_stats_app.shared_batch_stage_levels()" in sql:
-            self.row = (list(GROUPS), [list(level) for level in STAGE_LEVELS], db.stage_chains)
+            self.row = (list(db.groups), [list(level) for level in STAGE_LEVELS], db.stage_chains)
         elif sql == parallel.SESSION_LOCK_SQL:
             db.record(self.conn.name, "session lock")
             if db.fail_session_lock:
@@ -621,6 +624,59 @@ def test_groups_sharing_a_connection_each_commit_on_their_own() -> None:
         coordinator(db, parallelism=4).process(driver_conn(db), 101, 10100)
     assert sorted(db.committed) == sorted(g for g in GROUPS if g not in ("financial", "network"))
     assert not any(e.startswith("group network") for _, e in db.log)
+
+
+def _groups_by_connection(db: FakeDb, first: int, last: int) -> list[list[str]]:
+    by_conn: dict[str, list[str]] = {}
+    for name, event in db.log:
+        parts = event.split(" ")
+        if parts[0] == "group" and parts[2] == f"{first}..{last}":
+            by_conn.setdefault(name, []).append(parts[1])
+    return sorted(by_conn.values())
+
+
+def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds() -> None:
+    # The first batch has no seconds to go by: call order, financial, content and network on one
+    # connection and users and custom_json on the other. By the first batch's seconds custom_json
+    # alone takes longer than every other group together, so it gets a connection of its own.
+    db = FakeDb(group_seconds={"financial": 0.5, "users": 1.25, "content": 0.75, "custom_json": 9.5, "network": 0.25})
+    c = coordinator(db, parallelism=2)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    assert _groups_by_connection(db, 1, 10000) == [["financial", "content", "network"], ["users", "custom_json"]]
+    assert _groups_by_connection(db, 10001, 20000) == [["custom_json"], ["financial", "users", "content", "network"]]
+
+
+def test_a_batch_after_one_without_every_groups_seconds_is_dealt_in_call_order() -> None:
+    db = FakeDb(group_seconds={"financial": 0.5, "users": None, "content": 0.75, "custom_json": 9.5, "network": 0.25})
+    c = coordinator(db, parallelism=2)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    assert _groups_by_connection(db, 10001, 20000) == [["financial", "content", "network"], ["users", "custom_json"]]
+
+
+def test_shards_of_one_group_tied_on_time_are_dealt_to_different_connections() -> None:
+    # haf_stats_app.processor_groups() with the users and custom_json shards, at about their
+    # seconds past 55M on steem-20. Longest first, users_2 and users_3 find four connections at
+    # 3 s, two of them with another users shard.
+    seconds: dict[str, float | None] = {
+        "financial": 1.75, "users_0": 1.5, "users_1": 1.25, "users_2": 1.25, "users_3": 1.25, "content": 3.75,
+        "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5, "custom_json_3": 1.5, "network": 1.5}
+    db = FakeDb(groups=list(seconds), group_seconds=seconds)
+    c = coordinator(db, parallelism=5)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    for batch in ((1, 10000), (10001, 20000)):
+        shares = _groups_by_connection(db, *batch)
+        assert sorted(g for share in shares for g in share) == sorted(seconds)
+        for prefix in ("users_", "custom_json_"):
+            assert all(sum(g.startswith(prefix) for g in share) <= 1 for share in shares), shares
+    shares = _groups_by_connection(db, 10001, 20000)
+    assert ["content"] in shares
+    assert max(sum(seconds[g] or 0.0 for g in share) for share in shares) == 4.25
 
 
 def test_a_failed_staging_step_runs_no_group_and_does_not_finish_the_batch() -> None:

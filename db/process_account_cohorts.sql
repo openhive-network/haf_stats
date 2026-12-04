@@ -192,12 +192,20 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- Incremental processor
+--
+-- _shard, when given, is a shard of the users processor group (users_shards(),
+-- db/process_block_range.sql): steps 1 and 2 apply the batch only to the accounts whose id is
+-- _shard modulo the number of shards (a created account by its new id, so its record and its
+-- flags are one shard's), and only the last shard, which the single-session path runs after the
+-- others, recomputes the summary from every shard's members, or records it deferred. NULL is the
+-- whole batch, every step.
 -- ---------------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS haf_stats_app.process_account_cohorts;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_account_cohorts(
     _first_block INT,
-    _last_block INT
+    _last_block INT,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -215,6 +223,7 @@ DECLARE
     _from_month DATE;
     _timed BOOLEAN;
     _t TIMESTAMPTZ;
+    _shards CONSTANT INT := cardinality(haf_stats_app.users_shards());
 BEGIN
     SELECT created_at INTO _block_time FROM hafd.blocks WHERE num = _last_block;
 
@@ -241,6 +250,7 @@ BEGIN
           SELECT id FROM hafd.operation_types
           WHERE name = 'hive::protocol::account_created_operation'
       )
+      AND (_shard IS NULL OR a.id % _shards = _shard)
     ON CONFLICT (account_id) DO NOTHING;
 
     -- Step 2: Mark rolling day-N retention flags. An account is retained at N
@@ -275,6 +285,7 @@ BEGIN
         FROM (
             SELECT DISTINCT account_id
             FROM haf_stats_batch_authored_ops
+            WHERE _shard IS NULL OR account_id % _shards = _shard
         ) b
         JOIN haf_stats_backend.account_cohort_members m
               ON m.account_id = b.account_id
@@ -328,7 +339,7 @@ BEGIN
     -- a boundary still refresh it; during massive sync the refresh is recorded
     -- instead, from its earliest cohort month (see defer_rollup_refresh,
     -- db/haf_stats_app.sql, for why its rows do not depend on when it runs).
-    IF (_last_block / 1200) <> ((_first_block - 1) / 1200) THEN
+    IF (_last_block / 1200) <> ((_first_block - 1) / 1200) AND (_shard IS NULL OR _shard = _shards - 1) THEN
         _from_month := (
             DATE_TRUNC('month', _block_time - INTERVAL '180 days')
             - INTERVAL '1 month'
