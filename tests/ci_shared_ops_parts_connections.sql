@@ -2,43 +2,49 @@
 -- authored_ops_<k> and exact_rc_<k> steps of the level after them, #172) on connections of their
 -- own, as the parallel sync runs them once its staging is split, level by level or in chains
 -- (#177). Each part commits its rows with
--- its marker, and the part of a stage that commits last -- whichever it is -- must mark the stage
--- complete, once (the last exact_rc part custom_json_ops too): the stage's finish lock each part
--- takes before its commit is what makes the last one see every other part's marker.
--- tests/ci_shared_ops_parts_equality.sql runs the parts in one transaction, where that lock is
--- never waited for.
+-- its marker. The part of authored_ops or exact_rc that commits last -- whichever it is -- must
+-- mark its stage complete, once (the last exact_rc part custom_json_ops too): the stage's finish
+-- lock each part takes before its commit is what makes the last one see every other part's
+-- marker. The ops parts mark no stage and take no finish lock: the ops stage's index steps
+-- (ops_index_<k>, #189) complete it, the one that finds every ops part in once it holds the
+-- ops-finish lock, once. tests/ci_shared_ops_parts_equality.sql runs the parts in one transaction,
+-- where those locks are never waited for.
 --
 --   OUT OF ORDER  blocks 6680-6690 (parts of 2, 3, 3 and 3 blocks), the parts committing in the
 --                 order 2, 0, 3, 1: each part after the first loads its rows while the part before
---                 it is still open, holding the lock, and is seen waiting for that lock; the ops
---                 stage is not marked complete until the last part commits.
+--                 it is still open, waiting for nothing, and an index step run then does nothing;
+--                 the ops stage is not marked complete once every part is in, but only by an index
+--                 step after that: of two at once, one builds the index while the other waits for
+--                 the ops-finish lock, then finds the stage complete.
 --   LEVEL 2 OUT OF ORDER
 --                 the same blocks' authored_ops parts in the order 2, 0, 3, 1, then their exact_rc
 --                 parts in the order 3, 1, 0, 2, each the same way: neither stage, nor
 --                 custom_json_ops, is marked complete until its last part commits.
 --   SHORT BATCH   blocks 6695-6696, fewer blocks than parts, so parts 0 and 2 load nothing; every
---                 part sent at once, each in a transaction of its own.
+--                 part sent at once, each in a transaction of its own, then every index step.
 --   CHAINED       blocks 6681-6690 (parts of 2, 3, 2 and 3 blocks) staged as the chains of
 --                 shared_batch_stage_chains() (#177), each on its part's connection: chains 3 and
---                 1 whole, ops part k then authored_ops' and exact_rc's part k, while ops parts 0
---                 and 2 are not staged, so no stage is complete; then chains 0 and 2 level by
---                 level, part 2 of each level loading while part 0 is open and seen waiting for
---                 that part's finish lock: each stage is marked complete by its last part.
+--                 1 whole, ops part k then the index step k and authored_ops' and exact_rc's part
+--                 k, while ops parts 0 and 2 are not staged, so no stage is complete; then chains 0
+--                 and 2 level by level: ops part 2 loading while part 0 is open, waiting for
+--                 nothing; then each step of the next level, step 2 seen waiting for step 0's
+--                 finish lock: each stage is marked complete once, the ops stage by index step 0.
 --   INTERLEAVED   blocks 6680-6689 (parts of 2, 3, 2 and 3 blocks) staged as the chains run at
---                 once: ops parts 1 and 3 commit, ops part 0 loads and stays open, holding the
---                 ops-finish lock, while chain 1's authored_ops and exact_rc parts run at once and
---                 commit; ops part 0 commits, and ops part 2, the last, is held in its build of
---                 the ops table's index (by a SHARE UPDATE EXCLUSIVE lock on it from a connection
---                 of its own) while chains 0 and 3's parts run and commit, on the table with no
---                 index. No part waits, and no stage marker is visible until the last part of its
---                 stage commits.
+--                 once: ops parts 1 and 3 commit, ops part 0 loads and stays open while chain 1's
+--                 index step, which does nothing, and its authored_ops and exact_rc parts run at
+--                 once and commit; ops parts 0 and 2 commit, and chain 2's index step is held in
+--                 its build of the ops table's index (by a SHARE UPDATE EXCLUSIVE lock on it from
+--                 a connection of its own) while chains 0 and 3's reader parts run and commit, on
+--                 the table with no index, and chain 0's index step waits for its ops-finish lock.
+--                 No reader part waits, and no stage marker is visible until the step that
+--                 completes its stage commits.
 --
 -- Each time exactly one marker of each stage must be written, the ops marker with the full set's
 -- op types, every part marked, and the staged rows must be prepare_batch_ops', or
 -- prepare_batch_authored_ops', prepare_batch_exact_rc's and prepare_batch_custom_json_ops', for the
 -- range, as multisets; the shared ops rows with no body for the custom_json ops (none of them a
--- community op), and with signers for the non-virtual ops whose body is not kept only. The ops table is indexed once its
--- stage is marked complete.
+-- community op), and with signers for the non-virtual ops whose body is not kept only. The ops
+-- table is indexed once its stage is marked complete.
 --
 -- The other connections must see the fixture, so the setup is committed and undone at the end;
 -- the setup, the scenarios and the connections record a failure rather than stop the file, and
@@ -347,24 +353,42 @@ BEGIN
         _conn := 'ci173_part_' || _k;
         PERFORM dblink_exec(_conn, 'BEGIN');
         PERFORM dblink_send_query(_conn, format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6690)', 'ops_' || _k));
-        IF _prev IS NOT NULL THEN
-            -- Loaded beside the open part before it, it waits for that part's commit.
-            PERFORM pg_temp.ci173_wait(_conn, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), TRUE);
-            PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
-        END IF;
+        -- Loaded beside the open part before it, it waits for nothing.
         PERFORM pg_temp.ci173_wait(_conn, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), FALSE);
         PERFORM pg_temp.ci173_returned(_conn);
+        IF _prev IS NOT NULL THEN
+            PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
+            -- With _k loaded but open, the index step finds a part missing.
+            PERFORM r.v FROM dblink('ci173_part_' || _prev, format('SELECT haf_stats_app.stage_shared_batch(%L, 6680, 6690)', 'ops_index_' || _prev)) AS r(v TEXT);
+        END IF;
         -- This session sees only what the parts committed: those before _k, not _k, which has
         -- loaded its rows and is still open. Whichever part _k is, the last one included, no
-        -- ops marker may be visible yet.
+        -- ops marker may be visible yet, nor an index.
         _marked := pg_temp.ci173_marked('ops', 6680, 6690);
-        IF _marked <> 0 THEN
-            RAISE EXCEPTION 'FAIL: out of order: % ops markers of 6680-6690 are visible with % of its % parts committed and part % loaded but open',
+        IF _marked <> 0 OR TO_REGCLASS(format('haf_stats_app.%I', 'shared_batch_ops_' || (
+                SELECT m.slot FROM haf_stats_app.shared_batch_marker AS m
+                WHERE m.stage = 'slot' AND m.first_block = 6680 AND m.last_block = 6690) || '_type_idx')) IS NOT NULL THEN
+            RAISE EXCEPTION 'FAIL: out of order: % ops markers of 6680-6690, or its index, are visible with % of its % parts committed and part % loaded but open',
                 _marked, _i - 1, cardinality(_order), _k;
         END IF;
         _prev := _k;
     END LOOP;
     PERFORM dblink_exec('ci173_part_' || _prev, 'COMMIT');
+    IF pg_temp.ci173_marked('ops', 6680, 6690) <> 0 THEN
+        RAISE EXCEPTION 'FAIL: out of order: the ops stage of 6680-6690 was marked complete by its last part, not an index step';
+    END IF;
+    -- Two index steps at once: the one that builds holds the ops-finish lock, the other waits for
+    -- it, then finds the stage complete.
+    PERFORM dblink_exec('ci173_part_0', 'BEGIN');
+    PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_0'', 6680, 6690)') AS r(v TEXT);
+    PERFORM dblink_send_query('ci173_part_1', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_1'', 6680, 6690)');
+    PERFORM pg_temp.ci173_wait('ci173_part_1', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 1), TRUE);
+    IF pg_temp.ci173_marked('ops', 6680, 6690) <> 0 THEN
+        RAISE EXCEPTION 'FAIL: out of order: the ops stage of 6680-6690 is marked with index step 0 open';
+    END IF;
+    PERFORM dblink_exec('ci173_part_0', 'COMMIT');
+    PERFORM pg_temp.ci173_wait('ci173_part_1', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 1), FALSE);
+    PERFORM pg_temp.ci173_returned('ci173_part_1');
     PERFORM pg_temp.ci173_check('out of order', 6680, 6690, 10);
 EXCEPTION WHEN OTHERS THEN
     INSERT INTO ci173_result VALUES (SQLERRM);
@@ -431,6 +455,13 @@ BEGIN
         PERFORM pg_temp.ci173_wait('ci173_part_' || _k, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), FALSE);
         PERFORM pg_temp.ci173_returned('ci173_part_' || _k);
     END LOOP;
+    FOR _k IN 0.._parts - 1 LOOP
+        PERFORM dblink_send_query('ci173_part_' || _k, format('SELECT haf_stats_app.stage_shared_batch(%L, 6695, 6696)', 'ops_index_' || _k));
+    END LOOP;
+    FOR _k IN 0.._parts - 1 LOOP
+        PERFORM pg_temp.ci173_wait('ci173_part_' || _k, (SELECT c.pid FROM ci173_conn AS c WHERE c.part = _k), FALSE);
+        PERFORM pg_temp.ci173_returned('ci173_part_' || _k);
+    END LOOP;
     PERFORM pg_temp.ci173_check('short batch', 6695, 6696, 3);
 EXCEPTION WHEN OTHERS THEN
     INSERT INTO ci173_result VALUES (SQLERRM);
@@ -442,6 +473,7 @@ DO $chained$
 DECLARE
     _k INT;
     _stage TEXT;
+    _finish TEXT;
     _marked BIGINT;
     _pid INT := (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2);
 BEGIN
@@ -453,7 +485,7 @@ BEGIN
     END IF;
     PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''slot'', 6681, 6690)') AS r(v TEXT);
     FOREACH _k IN ARRAY ARRAY[3, 1] LOOP
-        FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc'] LOOP
+        FOREACH _stage IN ARRAY ARRAY['ops', 'ops_index', 'authored_ops', 'exact_rc'] LOOP
             PERFORM r.v FROM dblink('ci173_part_' || _k, format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_' || _k)) AS r(v TEXT);
         END LOOP;
         _marked := pg_temp.ci173_marked('ops', 6681, 6690) + pg_temp.ci173_marked('authored_ops', 6681, 6690)
@@ -465,16 +497,27 @@ BEGIN
             RAISE EXCEPTION 'FAIL: chained: chain % did not mark its authored_ops and exact_rc parts of 6681-6690 before ops parts 0 and 2', _k;
         END IF;
     END LOOP;
-    FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc'] LOOP
+    PERFORM dblink_exec('ci173_part_0', 'BEGIN');
+    PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''ops_0'', 6681, 6690)') AS r(v TEXT);
+    PERFORM dblink_send_query('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_2'', 6681, 6690)');
+    PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, FALSE);
+    PERFORM pg_temp.ci173_returned('ci173_part_2');
+    PERFORM dblink_exec('ci173_part_0', 'COMMIT');
+    IF pg_temp.ci173_marked('ops', 6681, 6690) <> 0 THEN
+        RAISE EXCEPTION 'FAIL: chained: the ops stage of 6681-6690 is marked by its ops parts';
+    END IF;
+    FOREACH _stage IN ARRAY ARRAY['ops_index', 'authored_ops', 'exact_rc'] LOOP
+        -- The stage the step completes, whose finish lock it takes.
+        _finish := CASE WHEN _stage = 'ops_index' THEN 'ops' ELSE _stage END;
         PERFORM dblink_exec('ci173_part_0', 'BEGIN');
         PERFORM r.v FROM dblink('ci173_part_0', format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_0')) AS r(v TEXT);
         PERFORM dblink_send_query('ci173_part_2', format('SELECT haf_stats_app.stage_shared_batch(%L, 6681, 6690)', _stage || '_2'));
-        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, TRUE, _stage);
-        IF pg_temp.ci173_marked(_stage, 6681, 6690) <> 0 THEN
-            RAISE EXCEPTION 'FAIL: chained: the % stage of 6681-6690 is marked with part 0 open and part 2 waiting', _stage;
+        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, TRUE, _finish);
+        IF pg_temp.ci173_marked(_finish, 6681, 6690) <> 0 THEN
+            RAISE EXCEPTION 'FAIL: chained: the % stage of 6681-6690 is marked with step 0 open and step 2 waiting', _finish;
         END IF;
         PERFORM dblink_exec('ci173_part_0', 'COMMIT');
-        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, FALSE, _stage);
+        PERFORM pg_temp.ci173_wait('ci173_part_2', _pid, FALSE, _finish);
         PERFORM pg_temp.ci173_returned('ci173_part_2');
     END LOOP;
     PERFORM pg_temp.ci173_check('chained', 6681, 6690, 9);
@@ -511,20 +554,27 @@ BEGIN
     END LOOP;
     PERFORM dblink_exec('ci173_part_0', 'BEGIN');
     PERFORM r.v FROM dblink('ci173_part_0', 'SELECT haf_stats_app.stage_shared_batch(''ops_0'', 6680, 6689)') AS r(v TEXT);
+    -- Chain 1's index step, with ops part 0 open and part 2 not staged, on the connection part 2
+    -- leaves free.
+    PERFORM r.v FROM dblink('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_1'', 6680, 6689)') AS r(v TEXT);
 
-    -- Chain 1's parts with ops part 0 open, then chains 0 and 3's with ops part 2 in its index build:
-    -- the reader parts run on the connections the open ops part leaves free.
+    -- Chain 1's parts with ops part 0 open, then chains 0 and 3's with chain 2's index step in its
+    -- index build: the reader parts run on the connections the open steps leave free.
     FOREACH _chain IN ARRAY ARRAY['1', '0', '3'] LOOP
         IF _chain = '0' THEN
             PERFORM dblink_exec('ci173_part_0', 'COMMIT');
+            PERFORM r.v FROM dblink('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_2'', 6680, 6689)') AS r(v TEXT);
+            IF pg_temp.ci173_marked('ops', 6680, 6689) <> 0 THEN
+                RAISE EXCEPTION 'FAIL: interleaved: the ops stage of 6680-6689 is marked by its ops parts';
+            END IF;
             PERFORM dblink_connect('ci173_lock', format('dbname=%s user=postgres application_name=ci173_lock', current_database()));
             PERFORM dblink_exec('ci173_lock', 'BEGIN');
             PERFORM dblink_exec('ci173_lock', format('LOCK TABLE %s IN SHARE UPDATE EXCLUSIVE MODE', _ops));
-            PERFORM dblink_send_query('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_2'', 6680, 6689)');
+            PERFORM dblink_send_query('ci173_part_2', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_2'', 6680, 6689)');
             PERFORM pg_temp.ci173_wait_table('ci173_part_2', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2), _ops);
         END IF;
         IF EXISTS (SELECT FROM pg_index AS i WHERE i.indrelid = _ops) THEN
-            RAISE EXCEPTION 'FAIL: interleaved: the ops table of 6680-6689 has an index before its last ops part committed';
+            RAISE EXCEPTION 'FAIL: interleaved: the ops table of 6680-6689 has an index before its index step committed';
         END IF;
         _conns := ARRAY(SELECT jsonb_array_elements_text(_readers -> _chain)::INT);
         FOR _i IN 1..2 LOOP
@@ -538,17 +588,24 @@ BEGIN
         _marked := pg_temp.ci173_marked('ops', 6680, 6689) + pg_temp.ci173_marked('authored_ops', 6680, 6689)
                    + pg_temp.ci173_marked('exact_rc', 6680, 6689) + pg_temp.ci173_marked('custom_json_ops', 6680, 6689);
         IF _marked <> 0 THEN
-            RAISE EXCEPTION 'FAIL: interleaved: % stage markers of 6680-6689 are visible after chain %''s parts, with ops part % open',
-                _marked, _chain, CASE WHEN _chain = '1' THEN '0' ELSE '2 in its index build' END;
+            RAISE EXCEPTION 'FAIL: interleaved: % stage markers of 6680-6689 are visible after chain %''s parts, with %',
+                _marked, _chain, CASE WHEN _chain = '1' THEN 'ops part 0 open' ELSE 'index step 2 in its index build' END;
         END IF;
         IF pg_temp.ci173_marked('authored_ops_' || _chain, 6680, 6689) + pg_temp.ci173_marked('exact_rc_' || _chain, 6680, 6689) <> 2 THEN
             RAISE EXCEPTION 'FAIL: interleaved: chain %''s authored_ops and exact_rc parts of 6680-6689 are not both marked', _chain;
         END IF;
     END LOOP;
 
+    -- Chain 0's index step, on the connection no step holds, waits for index step 2's ops-finish
+    -- lock, and then finds the stage complete; so does chain 3's after it.
+    PERFORM dblink_send_query('ci173_part_1', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_0'', 6680, 6689)');
+    PERFORM pg_temp.ci173_wait('ci173_part_1', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 1), TRUE);
     PERFORM dblink_exec('ci173_lock', 'COMMIT');
     PERFORM pg_temp.ci173_wait('ci173_part_2', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 2), FALSE);
     PERFORM pg_temp.ci173_returned('ci173_part_2');
+    PERFORM pg_temp.ci173_wait('ci173_part_1', (SELECT c.pid FROM ci173_conn AS c WHERE c.part = 1), FALSE);
+    PERFORM pg_temp.ci173_returned('ci173_part_1');
+    PERFORM r.v FROM dblink('ci173_part_1', 'SELECT haf_stats_app.stage_shared_batch(''ops_index_3'', 6680, 6689)') AS r(v TEXT);
     IF pg_temp.ci173_marked('authored_ops', 6680, 6689) + pg_temp.ci173_marked('exact_rc', 6680, 6689) <> 0 THEN
         RAISE EXCEPTION 'FAIL: interleaved: authored_ops or exact_rc of 6680-6689 is marked complete without its part 2';
     END IF;

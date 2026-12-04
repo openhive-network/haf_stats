@@ -1135,6 +1135,36 @@ stubs the attach over a copy of `hafd.operations` it then revokes every privileg
 that read it would fail, and records each attach to check that only the slot step and the ops parts
 attach the stage).
 
+With users sharded ([#186](https://gitlab.syncad.com/hive/haf_stats/-/issues/186)), staging was
+still the longest step in 55% of the batches at 68-76M on steem-20 (3.5-4.3 s per 10,000-block
+batch) ([#189](https://gitlab.syncad.com/hive/haf_stats/-/issues/189)). Timed step by step on the
+densest batches of the workflow's 5M-block HAF (3.47-3.83M, about 130,000 ops each, one step at a
+time), a batch's staging went to: the slot step about 16 ms with its commit; each ops part's load
+0.07-0.18 s; the ops table's `CREATE INDEX` 0.043 s and its `ANALYZE` 0.048 s; each authored_ops
+part 0.05-0.12 s and that stage's `ANALYZE` 0.018 s; each exact_rc part about 0.01 s, its
+custom_json ops 0.001 s and their two `ANALYZE`s 0.001 s. The ops stage's index and `ANALYZE`, about
+as long as one ops part's load, ran in the ops part that committed last, and so delayed that
+chain's reader parts, though no reader part needs them: they scan the table on their op id range,
+and only the groups read it through the index and its statistics. On a 1,040,000-op copy of the
+ops table, about a 70M batch, they took 0.39 s and 0.10 s. So they are a step of their own in the
+level after the ops parts: `ops_index_<k>`, in chain k beside its reader parts. The one that finds
+every ops part's marker once it holds the ops-finish lock builds the index, analyzes the table and
+marks the ops stage complete; the others find a part missing, or the stage complete, and return.
+The chain of the ops part that commits last always finds every part in, so a staging whose ops
+parts all commit is always completed. The ops parts no longer take the finish lock. A chain's
+reader parts now start as soon as its ops part is in, and the index and `ANALYZE` run beside
+them: the last chain takes the longer of its reader parts and its index step, not their sum. On the 5M HAF's six densest batches, each
+staged twice in chains as the parallel sync splits them (but with a new connection per step), a
+staging took 0.452 s on average (0.42-0.50 s), against 0.485 s (0.46-0.54 s) before: the slowest
+ops part's round trip fell from 0.246 s to 0.163 s, the slowest reader round trip, now holding the
+index step, rose from 0.191 s to 0.226 s.
+A split staging holds three connections per chain, twelve in all, but three of the index steps
+return at once. `prepare_batch_ops` now times the ops parts' load alone; no step times the index
+step. The staged rows equal the single-session path's (`tests/ci_shared_ops_parts_equality.sql`),
+and on connections of their own (`tests/ci_shared_ops_parts_connections.sql`) the ops parts wait
+for nothing, an index step run before every part is in does nothing, and of two index steps at
+once one builds while the other waits for its lock, then finds the stage complete.
+
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
 

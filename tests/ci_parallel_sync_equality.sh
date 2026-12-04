@@ -399,10 +399,12 @@ fail_staging_twice() {
         || { echo "the resume did not stop on the injected failure of the batch from $first staging itself, split:"; tail -40 "$log"; return 1; }
     staged="$(q "$db" "SELECT string_agg(DISTINCT stage COLLATE \"C\", ',' ORDER BY stage COLLATE \"C\") FROM haf_stats_app.shared_batch_marker
                        WHERE first_block = $first")" || return 1
+    # Every step's marker but the failed one's, and the stages but authored_ops: the ops stage's
+    # index steps write none of their own, only the ops stage's.
     expected="$(q "$db" "SELECT string_agg(s.stage COLLATE \"C\", ',' ORDER BY s.stage COLLATE \"C\") FROM (
                              SELECT jsonb_array_elements_text(l) FROM jsonb_array_elements(haf_stats_app.shared_batch_stage_levels()) AS l
                              UNION ALL VALUES ('ops'), ('exact_rc'), ('custom_json_ops')
-                         ) AS s (stage) WHERE s.stage <> 'authored_ops_1'")" || return 1
+                         ) AS s (stage) WHERE s.stage <> 'authored_ops_1' AND s.stage !~ '^ops_index_'")" || return 1
     [ "$staged" = "$expected" ] \
         || { echo "after the failed authored_ops_1 steps, stages '$staged' of the batch from $first committed, not $expected"; return 1; }
     at="$(q "$db" "SELECT last_processed_block FROM haf_stats_app.app_status")" || return 1

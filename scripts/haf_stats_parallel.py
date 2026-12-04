@@ -66,15 +66,16 @@ of a range sets it to 0 for the driver's transaction only (SET LOCAL), beside be
 Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it does in the
 dense blocks from about 57M on, the next staging is split instead: the first level's steps (the
 slot) at once, then the chains of haf_stats_app.shared_batch_stage_chains() at once, each a round
-trip per level -- ops part k, then the parts k of authored_ops and exact_rc, which read only ops
-part k's blocks -- and each step of a chain's level on a worker connection of its own. A chain
-does not wait for the other chains' ops parts, so the staging takes about its slowest chain, not
-the slowest ops part plus the slowest part after it (#177). It holds a connection for each step
-running at once: at most two per chain, the eight parts of authored_ops and exact_rc, as many as
-the widest level held when the levels ran one after another. Each step still commits on its own,
-so a failed step leaves the steps that committed, on its connection or another, to be reused when
-the range is staged again; the steps after it in its chain do not run, those of the other chains
-do. The value is a number of seconds; 0 splits every staging.
+trip per level -- ops part k, then the ops stage's index step k and the parts k of authored_ops
+and exact_rc, which read only ops part k's blocks -- and each step of a chain's level on a worker
+connection of its own. A chain does not wait for the other chains' ops parts, so the staging takes
+about its slowest chain, not the slowest ops part plus the slowest part after it (#177). The ops
+stage's index and ANALYZE, which only the groups need, are the work of the one index step that
+finds every ops part in, beside its chain's reader parts rather than before them (#189); the
+others return at once. It holds a connection for each step running at once: at most three per
+chain, the twelve steps of the last level. Each step still commits on its own, so a failed step
+leaves the steps that committed, on its connection or another, to be reused when the range is
+staged again; the steps after it in its chain do not run, those of the other chains do. The value is a number of seconds; 0 splits every staging.
 
 Each batch writes one line with the wall time of each of those four phases, as the driver
 measures the range processor's ("processed in"), and what bounds them:
@@ -92,9 +93,9 @@ staging the batch's range took, ahead or not, and "stage_level_seconds" each of 
 a single one for all of them, or, for a split staging, the slot's, then the slowest ops part's and
 the slowest reader part's. Those two may be of different chains, so they need not trace one path
 and may add up to more than "stage_seconds". "stage_chain_seconds" traces the paths: for a split
-staging, each chain's round trips' seconds in chain order (chain k's ops part k, then its parts k
-of authored_ops and exact_rc), so the chain with the largest sum is the one that bounded the
-staging after the slot; it is empty for a staging in one round trip. "ops_source" is where the
+staging, each chain's round trips' seconds in chain order (chain k's ops part k, then its index
+step k and parts k of authored_ops and exact_rc), so the chain with the largest sum is the one that
+bounded the staging after the slot; it is empty for a staging in one round trip. "ops_source" is where the
 batch's ops parts copied its ops from: "haf_stage" when HAF's shared operation stage (haf#561)
 covered the batch as it was staged, "own" (hafd.operations) otherwise; every reader reads the
 slot's copy either way (db/process_block_range.sql, "Shared batch staging"). An ops part that
