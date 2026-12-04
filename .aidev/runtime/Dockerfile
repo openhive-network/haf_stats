@@ -2,10 +2,6 @@
 # .aidev/project.yaml). Checks run with the caller's uid and, for the slots that
 # start the test stack (.aidev/test-stack.compose.yml), on that stack's network.
 #
-# Rebuilt 2026-12-04: the registry lost the previous build (aidev-tests@sha256:64830832...,
-# tag aidev-c2a747b1cf5f1b0a). This note changes the input hash, so the rebuild gets a tag of
-# its own and the pin moves in lockstep with its input.
-#
 #   the rewriter's own base, common-ci-configuration/nginx (openresty, Alpine; the
 #   tag Dockerfile.rewriter names), so endpoints/rewrite_rules.conf,
 #   endpoints/rpc_arguments.lua and docker/haf_stats_nginx.conf.template are served by
@@ -71,5 +67,9 @@ RUN chmod 0644 /opt/openapi/process_openapi.py \
 
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1 \
     PATH=/opt/venv/bin:/usr/local/openresty/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Rebuilt 2026-12-04: the registry lost the previous build (aidev-tests@sha256:64830832...,
+# tag aidev-c2a747b1cf5f1b0a). The label is a build-relevant input change, so the rebuild
+# gets a tag and digest of its own and the pin moves in lockstep with its input.
+LABEL org.syncad.aidev-tests.rebuilt="2026-12-04"
 ENTRYPOINT []
 CMD ["bash"]

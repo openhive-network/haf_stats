@@ -28,7 +28,7 @@ branches:
 environment:
   kind: "container"
   # Built by .aidev/runtime/build.sh from .aidev/runtime/Dockerfile (its only input).
-  image: "registry.gitlab.syncad.com/hive/haf_stats/aidev-tests@sha256:a0da83765c6adcb120a9df22877f8f7ceb16377a61d299b3118ffe2a54452c56"
+  image: "registry.gitlab.syncad.com/hive/haf_stats/aidev-tests@sha256:73062ec4e97815997dbe749cde456e7508485844e91f82caf2b4cb5c68bd17bf"
   inputs: [".aidev/runtime/Dockerfile"]
 
 issues:
