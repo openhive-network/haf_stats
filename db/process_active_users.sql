@@ -330,12 +330,61 @@ $$;
 --
 --  * _shard, when given, is a shard of the users processor group (users_shards(),
 --    db/process_block_range.sql): only the accounts whose id is _shard modulo the number of
---    shards get active_users_daily rows. active_user_ops_daily counts each operation once
---    however many shards its signers are in, so shard 0 alone counts the whole batch, and the
---    last shard alone refreshes the rollups that read every shard's rows (or records the
---    deferred refresh): no two shards upsert the same (day, op_class) or refresh row. NULL is
---    the whole batch, every step.
+--    shards get active_users_daily rows, and the batch's active_user_ops_daily counts are left
+--    to process_active_user_ops, the users_ops group, which runs before every shard in call
+--    order. The last shard alone refreshes the rollups that read every shard's rows and the
+--    operation counts (or records the deferred refresh): no two groups upsert the same
+--    (day, op_class) or refresh row. NULL is the whole batch, every step.
 -- ---------------------------------------------------------------------------
+
+-- The batch's active_user_ops_daily counts: one per operation, however many accounts signed it.
+-- The users_ops processor group on its own, so that no users shard carries work over the whole
+-- batch; process_active_users with no shard calls it too.
+DROP FUNCTION IF EXISTS haf_stats_app.process_active_user_ops;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_active_user_ops(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+SET from_collapse_limit = '16'
+SET join_collapse_limit = '16'
+SET enable_bitmapscan = 'off'
+AS $$
+BEGIN
+    PERFORM haf_stats_app.prepare_batch_authored_ops(_first_block, _last_block);
+    WITH
+    -- One row per authored op, so a multi-signer op counts as one operation. An op's day and
+    -- op_class are its own, so one row per op_id is one DISTINCT for both counts below
+    -- instead of two COUNT(DISTINCT op_id). DISTINCT ON, never a hashed DISTINCT or GROUP BY:
+    -- a HAF op id packs the block number and the op's position into one bigint, and
+    -- hashint8 XOR-folds the two halves, so a 10k-block batch's ids collapse onto ~50 per
+    -- hash value and a HashAggregate over them runs for minutes. DISTINCT ON is
+    -- always a Unique over sorted input, here the temp table's primary key, which leads
+    -- with op_id.
+    batch_op AS MATERIALIZED (
+        SELECT DISTINCT ON (op_id) day, op_class, op_id
+        FROM haf_stats_batch_authored_ops
+        ORDER BY op_id
+    ),
+    -- Operation volume per class plus the -1 ALL rollup.
+    op_counts AS (
+        SELECT day, op_class, COUNT(*) AS operations
+        FROM batch_op
+        WHERE op_class IS NOT NULL
+        GROUP BY day, op_class
+        UNION ALL
+        SELECT day, -1::SMALLINT, COUNT(*)
+        FROM batch_op
+        GROUP BY day
+    )
+    INSERT INTO haf_stats_backend.active_user_ops_daily (day, op_class, operations)
+    SELECT day, op_class, operations FROM op_counts
+    ON CONFLICT (day, op_class) DO UPDATE SET
+        operations = active_user_ops_daily.operations + EXCLUDED.operations;
+END;
+$$;
 
 DROP FUNCTION IF EXISTS haf_stats_app.process_active_users;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_active_users(
@@ -378,48 +427,20 @@ BEGIN
         FROM haf_stats_batch_authored_ops
         WHERE _shard IS NULL OR account_id % _shards = _shard
         GROUP BY day, account_id
-    ),
+    )
     -- ops is additive (DO UPDATE adds), so this table is now reprocess-sensitive:
     -- re-running the same block range double-counts ops. Safe because each block range
     -- is processed exactly once (op_id ranges are disjoint across batches) — the same
     -- exactly-once assumption the additive active_user_ops_daily counter already relies
     -- on. The presence aspect (one row per day/class/account) stays idempotent.
-    ins_members AS (
-        INSERT INTO haf_stats_backend.active_users_daily AS aud (day, op_class, account_id, ops)
-        SELECT day, op_class, account_id, ops FROM membership
-        ON CONFLICT (op_class, day, account_id) DO UPDATE SET
-            ops = aud.ops + EXCLUDED.ops
-        RETURNING 1
-    ),
-    -- One row per authored op, so a multi-signer op counts as one operation. An op's day and
-    -- op_class are its own, so one row per op_id is one DISTINCT for both counts below
-    -- instead of two COUNT(DISTINCT op_id). DISTINCT ON, never a hashed DISTINCT or GROUP BY:
-    -- a HAF op id packs the block number and the op's position into one bigint, and
-    -- hashint8 XOR-folds the two halves, so a 10k-block batch's ids collapse onto ~50 per
-    -- hash value and a HashAggregate over them runs for minutes. DISTINCT ON is
-    -- always a Unique over sorted input, here the temp table's primary key, which leads
-    -- with op_id. Empty, never scanned, in every shard but the first.
-    batch_op AS MATERIALIZED (
-        SELECT DISTINCT ON (op_id) day, op_class, op_id
-        FROM haf_stats_batch_authored_ops
-        WHERE _shard IS NULL OR _shard = 0
-        ORDER BY op_id
-    ),
-    -- Operation volume per class plus the -1 ALL rollup.
-    op_counts AS (
-        SELECT day, op_class, COUNT(*) AS operations
-        FROM batch_op
-        WHERE op_class IS NOT NULL
-        GROUP BY day, op_class
-        UNION ALL
-        SELECT day, -1::SMALLINT, COUNT(*)
-        FROM batch_op
-        GROUP BY day
-    )
-    INSERT INTO haf_stats_backend.active_user_ops_daily (day, op_class, operations)
-    SELECT day, op_class, operations FROM op_counts
-    ON CONFLICT (day, op_class) DO UPDATE SET
-        operations = active_user_ops_daily.operations + EXCLUDED.operations;
+    INSERT INTO haf_stats_backend.active_users_daily AS aud (day, op_class, account_id, ops)
+    SELECT day, op_class, account_id, ops FROM membership
+    ON CONFLICT (op_class, day, account_id) DO UPDATE SET
+        ops = aud.ops + EXCLUDED.ops;
+
+    IF _shard IS NULL THEN
+        PERFORM haf_stats_app.process_active_user_ops(_first_block, _last_block);
+    END IF;
 
 -- Refresh the get_daily_active_users rollup. Like account_cohort_retention this is the
 -- dominant per-batch cost yet feeds a coarse metric, so refresh only when the range

@@ -18,7 +18,10 @@
 #
 #   single    at parallelism 1: the registered process_blocks procedure, with the users group
 #             one group, unsharded (haf_stats_app.users_shards() redefined as {users}), so every
-#             table the users shards write is compared with what the one group writes;
+#             table the users shards write is compared with what the one group writes. It reports
+#             the retained days whose active_user_ops_daily counts fewer operations than the day's
+#             active_users_daily ops add up to: an operation signed by several accounts, counted
+#             once, whose signers may be in different users shards;
 #   parallel  at HAF_STATS_SYNC_PARALLELISM=4 (scripts/haf_stats_parallel.py), with triggers
 #             that fail the network group once, on the first network_op_daily row of
 #             FAIL_BLOCK's day, the custom_json_1 shard of the custom_json group once, on its
@@ -53,6 +56,9 @@
 #             only once three more batches have committed past the first block whose day moves
 #             the retention window past the first block's month, so the retentions it held have
 #             rows to move, which they then move beside the batches after them.
+#
+# In every haf_stats_batch_phases line of the parallel and serial logs, no worker connection may
+# have been dealt two shards of one group while another was dealt none of it.
 #
 # The three run at once, each on its own clone, its output kept in OUT_DIR/<name>.out and
 # printed once all three are done. Then every haf_stats table's checksum
@@ -139,7 +145,39 @@ sync_single() {
         || { echo "the single-session clone's groups are not the unsharded users group"; return 1; }
     sync_to_stop "$single" "$out/single.log" 1 || { echo "the single-session sync failed:"; tail -40 "$out/single.log"; return 1; }
     echo "single-session sync to $stop_block: $((SECONDS - t0))s"
+    local multi
+    multi="$(q "$single" "SELECT COUNT(*) FROM haf_stats_backend.active_user_ops_daily AS o
+                          JOIN (SELECT a.day, SUM(a.ops) AS ops FROM haf_stats_backend.active_users_daily AS a
+                                WHERE a.op_class = -1 GROUP BY a.day) AS a USING (day)
+                          WHERE o.op_class = -1 AND o.operations < a.ops")" || return 1
+    # Blocks 1..3M, as CI syncs them, keep none in the retention window: reported, not required.
+    echo "single: $multi retained days with operations signed by several accounts, each counted once"
     psql "$haf_url/$single" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$out/single.checksums"
+}
+
+# LOG: every batch's dealing in its haf_stats_batch_phases lines keeps the shards of a group
+# (<group>_<i>) apart: no connection holds two of them while another holds none.
+check_dealing() {
+    /usr/bin/python3 - "$1" <<'PY'
+import json, re, sys
+batches = bad = 0
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    m = re.search(r"haf_stats_batch_phases (\{.*\})\s*$", line)
+    if not m:
+        continue
+    shares = json.loads(m.group(1))["connections"]
+    batches += 1
+    families = {g.rsplit("_", 1)[0] for share in shares for g in share if re.search(r"_\d+$", g)}
+    for family in families:
+        counts = [sum(1 for g in share if re.fullmatch(re.escape(family) + r"_\d+", g)) for share in shares]
+        if max(counts) - min(counts) > 1:
+            bad += 1
+            print(f"FAIL: {family} shards dealt {counts} across connections {shares}")
+if batches == 0 or bad:
+    print(f"FAIL: {bad} unevenly dealt groups in {batches} batches")
+    sys.exit(1)
+print(f"{batches} batches dealt every group's shards apart")
+PY
 }
 
 # DB OUT: holds the daily retention's lock (run_daily_retention, db/process_block_range.sql) on a
@@ -360,6 +398,7 @@ fail_and_resume() {
     sync_to_stop "$db" "$log" "$resume_parallelism" "$split" \
         || { echo "$name: the sync resumed at parallelism $resume_parallelism failed:"; tail -40 "$log"; return 1; }
     echo "$name: sync to $stop_block, with the failure and the resume at parallelism $resume_parallelism: $((SECONDS - t0))s"
+    check_dealing "$log" || return 1
 
     left="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.processor_group_progress")" || return 1
     [ "$left" = 0 ] || { echo "FAIL: $name: $left progress rows left after the resumed sync"; return 1; }

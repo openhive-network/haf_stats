@@ -79,6 +79,7 @@ PROCESSORS: tuple[str, ...] = (
     "prepare_batch_ops",
     "process_financial",
     "prepare_batch_authored_ops",
+    "process_active_user_ops",
     "process_account_cohorts",
     "process_active_users",
     "process_community_registry",

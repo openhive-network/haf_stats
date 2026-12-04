@@ -495,9 +495,12 @@ $$;
 -- writes:
 --
 --   financial    account_financial_*
---   users        account_cohort_*, active_user*: both read prepare_batch_authored_ops. A group
+--   users_ops    active_user_ops_daily: reads prepare_batch_authored_ops. One count per
+--                operation over the whole batch, so a group of its own rather than any users
+--                shard's work: it runs before the users shards, whose last refreshes from it
+--   users        account_cohort_*, active_users*: both read prepare_batch_authored_ops. A group
 --                per account shard (users_shards()), each writing only its accounts' rows; the
---                first shard also counts the batch's operations, the last refreshes the rollups
+--                last refreshes the rollups
 --   content      community_registry before content_stats (a community registered in the batch
 --                must be in community_registry when the comment scan classifies posts
 --                addressed to it), content_stats before content_cohorts (which reads
@@ -578,12 +581,14 @@ $$;
 
 -- The users group's shards, as custom_json's. Shard i applies the batch to the accounts whose id is
 -- i modulo the number of shards: their active_users_daily and account_cohort_members rows (an
--- account created in the batch by its new id). The rows keyed by day, not by account, are each
--- written by one shard over the whole batch, so no two shards upsert the same row:
--- active_user_ops_daily, which counts each operation once however many shards its signers are in,
--- by the first shard; and the rollup refreshes (or the deferred refresh rows that stand for them),
--- which read every shard's rows, by the last, which process_block_range runs after the others.
--- One shard, named 'users', is the group unsharded. Change the number only with no batch in flight.
+-- account created in the batch by its new id). The rows keyed by day, not by account, are not a
+-- shard's to split: active_user_ops_daily counts each operation once however many shards its
+-- signers are in, so the users_ops group counts the whole batch's, and no shard carries work over
+-- the whole batch beside its accounts'; the rollup refreshes (or the deferred refresh rows that
+-- stand for them), which read every shard's rows and users_ops', are the last shard's, which
+-- process_block_range runs after users_ops and the other shards. So no two groups upsert the
+-- same row. One shard, named 'users', is the group unsharded. Change the number only with no
+-- batch in flight.
 DROP FUNCTION IF EXISTS haf_stats_app.users_shards;
 CREATE OR REPLACE FUNCTION haf_stats_app.users_shards()
 RETURNS TEXT []
@@ -593,6 +598,25 @@ AS $$
     SELECT ARRAY['users_0', 'users_1', 'users_2', 'users_3']::TEXT [];
 $$;
 
+-- A batch in flight under an install whose groups had no users_ops: its first users shard, or the
+-- users group unsharded, counted the batch's operations, so users_ops has applied what that group
+-- has. Before processor_groups() below names users_ops, which is how this tells such an install
+-- from one where users_ops failed beside a committed users_0.
+DO $$
+BEGIN
+    -- Nested: one expression is planned whole, the call too on an install without the function.
+    IF to_regprocedure('haf_stats_app.processor_groups()') IS NOT NULL THEN
+        IF NOT 'users_ops' = ANY(haf_stats_app.processor_groups()) THEN
+            INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds)
+            SELECT 'users_ops', p.first_block, p.last_block, NULL
+            FROM haf_stats_app.processor_group_progress AS p
+            WHERE p.group_name IN ('users_0', 'users')
+            ON CONFLICT (group_name) DO NOTHING;
+        END IF;
+    END IF;
+END
+$$;
+
 -- The groups in call order: the order process_block_range runs them in.
 DROP FUNCTION IF EXISTS haf_stats_app.processor_groups;
 CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups()
@@ -600,7 +624,7 @@ RETURNS TEXT []
 LANGUAGE sql
 IMMUTABLE
 AS $$
-    SELECT ARRAY['financial']::TEXT []
+    SELECT ARRAY['financial', 'users_ops']::TEXT []
            || haf_stats_app.users_shards()
            || ARRAY['content']::TEXT []
            || haf_stats_app.custom_json_shards()
@@ -1539,10 +1563,14 @@ BEGIN
         IF _timed AND NOT 'ops' = ANY(_shared) THEN _t := haf_stats_app.report_processor_timing('prepare_batch_ops', _first_block, _last_block, _t, '{non_virtual,author_reward_operation,comment_benefactor_reward_operation,curation_reward_operation,interest_operation,fill_transfer_from_savings_operation,fill_vesting_withdraw_operation,producer_reward_operation,liquidity_reward_operation,proposal_pay_operation,fill_order_operation,account_created_operation,producer_missed_operation,ineffective_delete_comment_operation}', NULL); END IF;
         PERFORM haf_stats_app.process_financial(_first_block, _last_block);
         IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_financial', _first_block, _last_block, _t, '{author_reward_operation,comment_benefactor_reward_operation,curation_reward_operation,claim_reward_balance_operation,interest_operation,transfer_operation,transfer_to_savings_operation,transfer_from_savings_operation,fill_transfer_from_savings_operation,transfer_to_vesting_operation,fill_vesting_withdraw_operation,producer_reward_operation,liquidity_reward_operation,proposal_pay_operation,fill_order_operation}', NULL); END IF;
-    WHEN 'users_shard' THEN
-        -- Reported once per batch, as the first shard's, as custom_json's stages are.
+    WHEN 'users_ops' THEN
+        -- Reported once per batch, as users_ops': in one session the users shards find it staged,
+        -- and on a connection of its own a shard's own copy is timed in its process_account_cohorts.
         PERFORM haf_stats_app.prepare_batch_authored_ops(_first_block, _last_block);
-        IF _timed AND _shard = 0 AND NOT 'authored_ops' = ANY(_shared) THEN _t := haf_stats_app.report_processor_timing('prepare_batch_authored_ops', _first_block, _last_block, _t, '{non_virtual}', NULL); END IF;
+        IF _timed AND NOT 'authored_ops' = ANY(_shared) THEN _t := haf_stats_app.report_processor_timing('prepare_batch_authored_ops', _first_block, _last_block, _t, '{non_virtual}', NULL); END IF;
+        PERFORM haf_stats_app.process_active_user_ops(_first_block, _last_block);
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_active_user_ops', _first_block, _last_block, _t, '{}', NULL); END IF;
+    WHEN 'users_shard' THEN
         PERFORM haf_stats_app.process_account_cohorts(_first_block, _last_block, _shard);
         IF _timed THEN _t := haf_stats_app.report_processor_timing('process_account_cohorts', _first_block, _last_block, _t, '{account_created_operation}', NULL, _shard); END IF;
         PERFORM haf_stats_app.process_active_users(_first_block, _last_block, _shard);

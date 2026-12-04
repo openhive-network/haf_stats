@@ -83,7 +83,7 @@ measures the range processor's ("processed in"), and what bounds them:
                             "staging":..,"groups":..,"finish":..},"stage_seconds":..,
                             "stage_level_seconds":[..],"stage_chain_seconds":[[..],..],
                             "group_seconds":{"financial":..,..},"critical":"custom_json_0",
-                            "ops_source":"haf_stage"}
+                            "ops_source":"haf_stage","connections":[["users_0","financial"],..]}
 
 "begin" runs from the call to the staging's dispatch: begin_parallel_range, and on the first
 batch the query for the groups and staging steps. "staging" is the wait for the staging ahead
@@ -99,7 +99,7 @@ batch's ops parts copied its ops from: "haf_stage" when HAF's shared operation s
 covered the batch as it was staged, "own" (hafd.operations) otherwise; every reader reads the
 slot's copy either way (db/process_block_range.sql, "Shared batch staging"). An ops part that
 finds HAF's stage gone since then copies its sub-range from hafd.operations, and its INFO line
-says so.
+says so. "connections" holds the groups each worker connection was dealt, in the order it ran them.
 "group_seconds" each group's time on its worker connection (its
 haf_stats_app.processor_group_progress row, as finish_parallel_range returns them; a group that
 applied the batch in an earlier delivery reports that delivery's). A batch staged ahead takes the longer of its groups and the next
@@ -108,15 +108,19 @@ haf_stats.processor_timings on, the staging ahead also logs its steps' timings u
 staged, which may be a range the driver never delivers. scripts/processor_timings_report.py reads
 both.
 
-Dealing the groups: the first batch's groups, and any batch after one that left a group without
-its seconds, are dealt in call order, connection i running groups i, i + n, ... of n connections,
-so the shards of one group, which are next to each other in the call order, go to different
-connections. Every other batch's are dealt by the seconds each group took in the batch before,
-longest first, each to the connection whose groups so far add up to the least time -- on a tie,
-one without a shard of the same group, then the one with the fewest groups: the batch's groups end
-about when its longest group or its share of the total does. A shard is named <group>_<i>
-(haf_stats_app.users_shards(), custom_json_shards()). In call order, with fewer connections than
-groups, two long groups could share a connection whatever the others took (#186).
+Dealing the groups: each batch's groups are dealt by the seconds each took in the last batch that
+reported them, longest first. A group no batch has reported yet, as every group of the first, goes
+by a fixed weight (_FIRST_BATCH_SECONDS: about what each took per 10k-block batch past 55M on
+steem-20, a group's split evenly among its shards), never by call order, which put financial,
+content and network on one connection (#190). A shard is named <group>_<i>
+(haf_stats_app.users_shards(), custom_json_shards()), and two shards of one group never share a
+connection while another connection has none of that group: each group goes to a connection with
+the fewest shards of its own group so far, so with more shards than connections the extra ones
+spread one per connection, and among those to the one whose groups so far add up to the least time,
+then the one with the fewest groups. Keeping shards apart comes before load because a group's
+shards are as long as each other: two on one connection run one after another, which is the time
+the split was to save, while another connection waits for them with less (#190). Each connection
+runs its groups in call order.
 
 The worker connections use the driver's connection parameters (conn.get_dsn_parameters(), so
 the same application_name the rebuild scripts look for) and the password the driver's
@@ -144,6 +148,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import zip_longest
@@ -277,7 +282,7 @@ class ParallelCoordinator:
         self._executor: ThreadPoolExecutor | None = None
         self._groups: list[str] | None = None
         self._workers = 0
-        # Each group's seconds in the last batch that reported them.
+        # Each group's seconds in the last batch that reported them, or its first batch weight.
         self._group_seconds: dict[str, float] = {}
         self._stage_levels: list[list[str]] | None = None
         self._stage_chains: list[list[list[str]]] | None = None
@@ -329,7 +334,7 @@ class ParallelCoordinator:
         finish_started = time.monotonic()
         cur.execute("SELECT haf_stats_app.finish_parallel_range(%s, %s)", (first_block, last_block))
         group_seconds: dict[str, float | None] = cur.fetchone()[0]
-        self._group_seconds = {g: t for g, t in group_seconds.items() if t is not None}
+        self._group_seconds.update({g: t for g, t in group_seconds.items() if t is not None})
         phases = {
             "begin": staging_started - started,
             "staging": groups_started - staging_started,
@@ -346,6 +351,7 @@ class ParallelCoordinator:
             "group_seconds": {g: None if t is None else round(t, 6) for g, t in group_seconds.items()},
             "critical": _critical(stage_seconds, group_seconds),
             "ops_source": ops_source,
+            "connections": shares,
         }))
 
     def _run_at_once(
@@ -442,6 +448,7 @@ class ParallelCoordinator:
         workers = min(self._parallelism, len(groups))
         self._groups = list(groups)
         self._workers = workers
+        self._group_seconds = _first_batch_seconds(self._groups)
         self._stage_levels = [list(level) for level in levels]
         self._stage_chains = [[list(level) for level in chain] for chain in chains]
         if (sorted(step for chain in self._stage_chains for level in chain for step in level)
@@ -644,21 +651,42 @@ def _results(futures: Sequence[Future[Any]]) -> list[Any]:
 
 _SHARD_SUFFIX = re.compile(r"_\d+$")
 
+# Seconds per 10k-block batch past 55M on steem-20 of each group (#186), all of a sharded group's
+# shards together, and of one this does not name.
+_FIRST_BATCH_SECONDS: dict[str, float] = {
+    "financial": 1.7,
+    "users_ops": 0.3,
+    "users": 5.0,
+    "content": 3.7,
+    "custom_json": 6.4,
+    "network": 1.6,
+}
+_UNKNOWN_GROUP_SECONDS = 1.0
+
+
+def _family(group: str) -> str:
+    """The group a shard is of; any other group's own name."""
+    return _SHARD_SUFFIX.sub("", group)
+
+
+def _first_batch_seconds(groups: Sequence[str]) -> dict[str, float]:
+    """Each of `groups`' weight before any batch has timed it: its group's _FIRST_BATCH_SECONDS,
+    split evenly among that group's shards in `groups`."""
+    shards = Counter(_family(g) for g in groups)
+    return {g: _FIRST_BATCH_SECONDS.get(_family(g), _UNKNOWN_GROUP_SECONDS) / shards[_family(g)] for g in groups}
+
 
 def _deal(groups: Sequence[str], workers: int, seconds: Mapping[str, float]) -> list[list[str]]:
-    """`groups` dealt out to `workers` connections, each connection's in call order: in call order
-    unless `seconds` holds every group's, otherwise longest first, each to the connection with the
-    least time so far, then without a shard of the same group, then the fewest groups, then the
-    lowest index."""
-    if any(g not in seconds for g in groups):
-        return [list(groups[i::workers]) for i in range(workers)]
+    """`groups` dealt out to `workers` connections by their `seconds`, each connection's in call
+    order: longest first, each to a connection with the fewest of its group's shards so far, among
+    those the one with the least time so far, then the fewest groups, then the lowest index."""
     order = {g: i for i, g in enumerate(groups)}
     shares: list[list[str]] = [[] for _ in range(workers)]
     loads = [0.0] * workers
     for group in sorted(groups, key=lambda g: (-seconds[g], order[g])):
-        family = _SHARD_SUFFIX.sub("", group)
+        family = _family(group)
         i = min(range(workers), key=lambda k: (
-            loads[k], any(_SHARD_SUFFIX.sub("", g) == family for g in shares[k]), len(shares[k]), k))
+            sum(_family(g) == family for g in shares[k]), loads[k], len(shares[k]), k))
         shares[i].append(group)
         loads[i] += seconds[group]
     return [sorted(share, key=order.__getitem__) for share in shares if share]

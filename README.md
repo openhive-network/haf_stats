@@ -888,11 +888,11 @@ stops instead of proceeding ([#75](https://gitlab.syncad.com/hive/haf_stats/-/is
 connections the massive sync spreads each batch over. With `1` every batch runs in one
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
-batch's processors run in eleven groups (`haf_stats_app.processor_groups()`, described in
+batch's processors run in twelve groups (`haf_stats_app.processor_groups()`, described in
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
-logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than eleven
-adds nothing, because there are eleven groups. Staging the next batch takes up to eight more
+logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than twelve
+adds nothing, because there are twelve groups. Staging the next batch takes up to eight more
 connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
@@ -907,23 +907,33 @@ Four more are shards of the users group
 (`haf_stats_app.users_shards()`): shard *i* writes the `active_users_daily` and
 `account_cohort_members` rows of the accounts whose id is *i* modulo 4. Past 55M on steem-20 the
 users group, then one group, was the slowest in most batches, 5 s of a 6.9 s batch, and raising
-the parallelism did not help. The rows keyed by day are each one shard's, so no two shards
-upsert one row: `users_0` counts the batch's operations into `active_user_ops_daily` (an
-operation signed by accounts of several shards counts once), and `users_3` refreshes
+the parallelism did not help. The rows keyed by day are not split by shard. The batch's
+operations are counted into `active_user_ops_daily` (an operation signed by accounts of several
+shards counts once) by a group of its own, `users_ops`
+([#190](https://gitlab.syncad.com/hive/haf_stats/-/issues/190)), so no shard carries work over
+the whole batch beside its accounts'. Concurrent shards upserting the same `(day, op_class)` rows
+would wait on each other's row locks until they commit. `users_3` refreshes
 `active_users_period_counts`, `active_users_account_monthly` and `account_cohort_retention`, or
-records them deferred during massive sync. The single-session path runs `users_3` last, so its
-refreshes read every shard's rows. Redefining `users_shards()` as `{users}` makes the group one
-again, as it was; the CI sync compares the two (`tests/ci_parallel_sync_equality.sh`).
+records them deferred during massive sync. The single-session path runs `users_ops` before the
+shards and `users_3` last, so its refreshes read every shard's rows and the operation counts.
+Redefining `users_shards()` as `{users}` makes the group one again, as it was; the CI sync
+compares the two (`tests/ci_parallel_sync_equality.sh`).
 
-The first batch's groups are dealt to the connections in call order, so the shards of one group,
-which are next to each other, go to different connections. Each later batch's are dealt by the
-seconds each group took in the batch before (`group_seconds`, below), longest first, each to the
-connection whose groups add up to the least time so far, and on a tie to one without a shard of
-the same group. So a batch's groups take about the longest group, or the eleven groups' total
-divided by the parallelism, whichever is more. With the past-55M times above (content 3.7 s,
-financial 1.7 s, network and each custom_json shard 1.6 s, and the users group's 5 s in four
-shards) that total is about 18 s, so it takes a parallelism of 5 to bring the groups near 4 s and
-6 or more to leave the content group, still one group, as what bounds them.
+Each batch's groups are dealt by the seconds each group took in the last batch that reported them
+(`group_seconds`, below), longest first. The first batch goes by fixed weights per group (about
+the past-55M times below, a group's split evenly among its shards), not by call order, which put
+financial, content and network on one connection. Two shards of one group never share a
+connection while another connection has none of that group. With more shards than connections
+the extra ones spread one per connection. Among the connections that allows, a group goes to the
+one whose groups add up to the least time so far. So a batch's groups take about the longest
+group, or the twelve groups' total divided by the parallelism, whichever is more. The exception
+is a parallelism equal to the shard count, where every connection must hold one shard of each
+sharded group. With the past-55M times (content 3.7 s, financial 1.7 s, network and each
+custom_json shard 1.6 s, and the users group's 5 s in four shards) that total is about 18 s. At a
+parallelism of 4, content's connection also runs a custom_json and a users shard, about 6.5 s. It
+takes a parallelism of 5 to bring the groups near 4.5 s, and 6 or more to leave the content
+group, still one group, as what bounds them. The phases line logs each connection's groups
+(`connections`).
 
 The content group is not sharded. Its comment scan decides create or edit from each comment's
 `comment_registry` row, and a reply's community from its parent's row, so a shard would read
