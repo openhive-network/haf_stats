@@ -59,6 +59,7 @@ function haf_stats_app.prepare_batch_ops(_first_block integer, _last_block integ
 function haf_stats_app.prepare_community_batch_stage() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_rollup_refreshes(_massive boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_account_cohorts(_first_block integer, _last_block integer, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.process_active_user_ops(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_active_users(_first_block integer, _last_block integer, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_block_range(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.process_blocks(IN _block_range hive.blocks_range) | owner=haf_stats_owner | secdef=false | acl=<default>
