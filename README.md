@@ -917,9 +917,9 @@ again, as it was; the CI sync compares the two (`tests/ci_parallel_sync_equality
 
 The first batch's groups are dealt to the connections in call order, so the shards of one group,
 which are next to each other, go to different connections. Each later batch's are dealt by the
-seconds each group took in the batch before (`group_seconds`, below), longest first, each to the
-connection whose groups add up to the least time so far, and on a tie to one without a shard of
-the same group. So a batch's groups take about the longest group, or the eleven groups' total
+seconds each group took in the batch before (`group_seconds`, below), longest first, each to a
+connection without a shard of the same group while there is one, and among those to the one whose
+groups add up to the least time so far. So a batch's groups take about the longest group, or the eleven groups' total
 divided by the parallelism, whichever is more. With the past-55M times above (content 3.7 s,
 financial 1.7 s, network and each custom_json shard 1.6 s, and the users group's 5 s in four
 shards) that total is about 18 s, so it takes a parallelism of 5 to bring the groups near 4 s and

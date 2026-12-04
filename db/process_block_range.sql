@@ -630,10 +630,10 @@ SELECT
     p.seconds
 FROM haf_stats_app.processor_group_progress AS p
 CROSS JOIN unnest(haf_stats_app.users_shards()) AS s (name)
-WHERE p.group_name = 'users' AND NOT 'users' = ANY(haf_stats_app.users_shards())
+WHERE p.group_name = 'users' AND array_position(haf_stats_app.users_shards(), 'users') IS NULL
 ON CONFLICT (group_name) DO NOTHING;
 DELETE FROM haf_stats_app.processor_group_progress
-WHERE group_name = 'users' AND NOT 'users' = ANY(haf_stats_app.users_shards());
+WHERE group_name = 'users' AND array_position(haf_stats_app.users_shards(), 'users') IS NULL;
 
 -- The first block of _first_block.._last_block that _group has still to apply, or NULL when it
 -- has applied all of them. A batch is delivered again from the block it started at, so a
@@ -1515,12 +1515,13 @@ DECLARE
     _timed BOOLEAN := current_setting('haf_stats.processor_timings', TRUE) = 'on';
     _t TIMESTAMPTZ;
     _users_shard INT := array_position(haf_stats_app.users_shards(), _group) - 1;
-    _shard INT := array_position(haf_stats_app.custom_json_shards(), _group) - 1;
-    -- Every shard of the users and custom_json groups runs its group's one branch below, with its
-    -- shard.
+    _custom_json_shard INT := array_position(haf_stats_app.custom_json_shards(), _group) - 1;
+    -- Every shard of the users and custom_json groups runs its group's one branch below, with
+    -- _shard its number in its group.
+    _shard INT := coalesce(_users_shard, _custom_json_shard);
     _branch TEXT := CASE
         WHEN _users_shard IS NOT NULL THEN 'users_shard'
-        WHEN _shard IS NOT NULL THEN 'custom_json_shard'
+        WHEN _custom_json_shard IS NOT NULL THEN 'custom_json_shard'
         ELSE _group
     END;
 BEGIN
@@ -1542,11 +1543,11 @@ BEGIN
     WHEN 'users_shard' THEN
         -- Reported once per batch, as the first shard's, as custom_json's stages are.
         PERFORM haf_stats_app.prepare_batch_authored_ops(_first_block, _last_block);
-        IF _timed AND _users_shard = 0 AND NOT 'authored_ops' = ANY(_shared) THEN _t := haf_stats_app.report_processor_timing('prepare_batch_authored_ops', _first_block, _last_block, _t, '{non_virtual}', NULL); END IF;
-        PERFORM haf_stats_app.process_account_cohorts(_first_block, _last_block, _users_shard);
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('process_account_cohorts', _first_block, _last_block, _t, '{account_created_operation}', NULL, _users_shard); END IF;
-        PERFORM haf_stats_app.process_active_users(_first_block, _last_block, _users_shard);
-        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_active_users', _first_block, _last_block, _t, '{}', NULL, _users_shard); END IF;
+        IF _timed AND _shard = 0 AND NOT 'authored_ops' = ANY(_shared) THEN _t := haf_stats_app.report_processor_timing('prepare_batch_authored_ops', _first_block, _last_block, _t, '{non_virtual}', NULL); END IF;
+        PERFORM haf_stats_app.process_account_cohorts(_first_block, _last_block, _shard);
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('process_account_cohorts', _first_block, _last_block, _t, '{account_created_operation}', NULL, _shard); END IF;
+        PERFORM haf_stats_app.process_active_users(_first_block, _last_block, _shard);
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_active_users', _first_block, _last_block, _t, '{}', NULL, _shard); END IF;
     WHEN 'content' THEN
         PERFORM haf_stats_app.process_community_registry(_first_block, _last_block);
         IF _timed THEN _t := haf_stats_app.report_processor_timing('process_community_registry', _first_block, _last_block, _t, '{account_created_operation,custom_json_operation}', NULL); END IF;

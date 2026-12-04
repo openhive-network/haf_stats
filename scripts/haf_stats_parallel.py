@@ -112,9 +112,10 @@ Dealing the groups: the first batch's groups, and any batch after one that left 
 its seconds, are dealt in call order, connection i running groups i, i + n, ... of n connections,
 so the shards of one group, which are next to each other in the call order, go to different
 connections. Every other batch's are dealt by the seconds each group took in the batch before,
-longest first, each to the connection whose groups so far add up to the least time -- on a tie,
-one without a shard of the same group, then the one with the fewest groups: the batch's groups end
-about when its longest group or its share of the total does. A shard is named <group>_<i>
+longest first, each to a connection without a shard of the same group if there is one (two
+shards of a group on one connection run one after the other), then the one whose groups so far
+add up to the least time, then the one with the fewest groups: the batch's groups end about when
+its longest group or its share of the total does. A shard is named <group>_<i>
 (haf_stats_app.users_shards(), custom_json_shards()). In call order, with fewer connections than
 groups, two long groups could share a connection whatever the others took (#186).
 
@@ -647,9 +648,9 @@ _SHARD_SUFFIX = re.compile(r"_\d+$")
 
 def _deal(groups: Sequence[str], workers: int, seconds: Mapping[str, float]) -> list[list[str]]:
     """`groups` dealt out to `workers` connections, each connection's in call order: in call order
-    unless `seconds` holds every group's, otherwise longest first, each to the connection with the
-    least time so far, then without a shard of the same group, then the fewest groups, then the
-    lowest index."""
+    unless `seconds` holds every group's, otherwise longest first, each to a connection without a
+    shard of the same group if there is one, then the one with the least time so far, then the
+    fewest groups, then the lowest index."""
     if any(g not in seconds for g in groups):
         return [list(groups[i::workers]) for i in range(workers)]
     order = {g: i for i, g in enumerate(groups)}
@@ -658,7 +659,7 @@ def _deal(groups: Sequence[str], workers: int, seconds: Mapping[str, float]) -> 
     for group in sorted(groups, key=lambda g: (-seconds[g], order[g])):
         family = _SHARD_SUFFIX.sub("", group)
         i = min(range(workers), key=lambda k: (
-            loads[k], any(_SHARD_SUFFIX.sub("", g) == family for g in shares[k]), len(shares[k]), k))
+            any(_SHARD_SUFFIX.sub("", g) == family for g in shares[k]), loads[k], len(shares[k]), k))
         shares[i].append(group)
         loads[i] += seconds[group]
     return [sorted(share, key=order.__getitem__) for share in shares if share]

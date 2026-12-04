@@ -627,12 +627,18 @@ def test_groups_sharing_a_connection_each_commit_on_their_own() -> None:
 
 
 def _groups_by_connection(db: FakeDb, first: int, last: int) -> list[list[str]]:
-    by_conn: dict[str, list[str]] = {}
+    """The range's groups as dealt: each round trip's, one share each. A connection a share left
+    idle may take another share of the batch, so its groups are not one share."""
+    trips: list[list[str]] = []
+    current: dict[str, list[str]] = {}
     for name, event in db.log:
         parts = event.split(" ")
-        if parts[0] == "group" and parts[2] == f"{first}..{last}":
-            by_conn.setdefault(name, []).append(parts[1])
-    return sorted(by_conn.values())
+        if event == "round trip":
+            current[name] = []
+            trips.append(current[name])
+        elif parts[0] == "group" and parts[2] == f"{first}..{last}":
+            current[name].append(parts[1])
+    return sorted(trip for trip in trips if trip)
 
 
 def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds() -> None:
@@ -659,8 +665,10 @@ def test_a_batch_after_one_without_every_groups_seconds_is_dealt_in_call_order()
 
 def test_shards_of_one_group_tied_on_time_are_dealt_to_different_connections() -> None:
     # haf_stats_app.processor_groups() with the users and custom_json shards, at about their
-    # seconds past 55M on steem-20. Longest first, users_2 and users_3 find four connections at
-    # 3 s, two of them with another users shard.
+    # seconds past 55M on steem-20. Longest first by load alone, custom_json_3 would join another
+    # custom_json shard. Kept apart, the four connections beside content's each get one users and
+    # one custom_json shard, and financial adds to one of them: 4.5 s is the least a connection
+    # can then take.
     seconds: dict[str, float | None] = {
         "financial": 1.75, "users_0": 1.5, "users_1": 1.25, "users_2": 1.25, "users_3": 1.25, "content": 3.75,
         "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5, "custom_json_3": 1.5, "network": 1.5}
@@ -676,7 +684,7 @@ def test_shards_of_one_group_tied_on_time_are_dealt_to_different_connections() -
             assert all(sum(g.startswith(prefix) for g in share) <= 1 for share in shares), shares
     shares = _groups_by_connection(db, 10001, 20000)
     assert ["content"] in shares
-    assert max(sum(seconds[g] or 0.0 for g in share) for share in shares) == 4.25
+    assert max(sum(seconds[g] or 0.0 for g in share) for share in shares) == 4.5
 
 
 def test_a_failed_staging_step_runs_no_group_and_does_not_finish_the_batch() -> None:
