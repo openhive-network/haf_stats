@@ -3,13 +3,13 @@
 -- Without this, CI ran one guarded statement out of 14: comment_registry.community's
 -- ADD COLUMN, which every fresh install needs because its CREATE TABLE lacks the column. The other
 -- 13 met tables that already had what they add, or lacked what they drop, so a typo in one -- or a
--- catalog test that is wrongly always-FALSE -- shipped green. This undoes all 21 (#44 added three, #120 two,
--- #124 one, #166 one, #188 three); install-again has to redo them, and tests/ci_install_verify.sql asserts that each
+-- catalog test that is wrongly always-FALSE -- shipped green. This undoes all 22 (#44 added three, #120 two,
+-- #124 one, #166 one, #188 three, #193 one); install-again has to redo them, and tests/ci_install_verify.sql asserts that each
 -- one landed.
 --
---  14 dropped columns   active_users_daily.ops, comment_registry.community,
+--  15 dropped columns   active_users_daily.ops, comment_registry.community,
 --                       app_config.daily_retention_days (#124),
---                       processor_group_progress.seconds (#166),
+--                       processor_group_progress.seconds (#166) and .shards (#193),
 --                       account_custom_json_daily.op_bytes,
 --                       rc_exact on network_op_daily, network_custom_json_daily and
 --                       account_custom_json_daily (#44),
@@ -99,6 +99,7 @@ RESET ROLE;
 ALTER TABLE haf_stats_backend.active_users_daily DROP COLUMN ops;
 ALTER TABLE haf_stats_app.app_config DROP COLUMN daily_retention_days;
 ALTER TABLE haf_stats_app.processor_group_progress DROP COLUMN seconds;
+ALTER TABLE haf_stats_app.processor_group_progress DROP COLUMN shards;
 ALTER TABLE haf_stats_backend.comment_registry DROP COLUMN community;
 ALTER TABLE haf_stats_backend.account_custom_json_daily DROP COLUMN op_bytes;
 ALTER TABLE haf_stats_backend.account_custom_json_daily DROP COLUMN rc_exact;
@@ -151,6 +152,7 @@ BEGIN
         ('haf_stats_backend.active_users_daily', 'ops', FALSE),
         ('haf_stats_app.app_config', 'daily_retention_days', FALSE),
         ('haf_stats_app.processor_group_progress', 'seconds', FALSE),
+        ('haf_stats_app.processor_group_progress', 'shards', FALSE),
         ('haf_stats_backend.comment_registry', 'community', FALSE),
         ('haf_stats_backend.account_custom_json_daily', 'op_bytes', FALSE),
         ('haf_stats_backend.account_custom_json_daily', 'rc_estimated', TRUE),
@@ -214,6 +216,6 @@ BEGIN
         RAISE EXCEPTION 'break-schema: haf_stats_user has no direct hive_applications_owner_group edge, so that arm of the revoke goes untested';
     END IF;
 
-    RAISE NOTICE 'break-schema: all 21 guarded upgrades have work to do again (13 columns dropped, rc_estimated and the three vote count columns back, account_financial_daily in its TEXT shape with one row, both custom_json rollups keyed on json_id TEXT with one row each), and active_users_daily is on its pre-#124 key';
+    RAISE NOTICE 'break-schema: all 22 guarded upgrades have work to do again (14 columns dropped, rc_estimated and the three vote count columns back, account_financial_daily in its TEXT shape with one row, both custom_json rollups keyed on json_id TEXT with one row each), and active_users_daily is on its pre-#124 key';
 END;
 $check$;

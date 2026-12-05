@@ -316,10 +316,10 @@ $shim$;
 
 -- The upgrade branch of the guarded migrations actually ran. (#96)
 --
--- tests/ci_break_schema.sql undid all 21 guarded upgrades before install-again: fourteen columns
+-- tests/ci_break_schema.sql undid all 22 guarded upgrades before install-again: fifteen columns
 -- dropped, rc_estimated and the three vote count columns put back, account_financial_daily put back in its TEXT
 -- category/direction shape with one row, and both custom_json rollups put back on json_id TEXT
--- with one row each. Without break-schema only one of the 21 migration
+-- with one row each. Without break-schema only one of the 22 migration
 -- statements (comment_registry.community's ADD COLUMN) would run in CI, so a typo in any other, or
 -- a catalog test that is wrongly always-FALSE, would ship green. install-under-lock then proves the opposite
 -- direction -- that no guard fires once everything is applied (tests/ci_install_no_upgrade.sh).
@@ -334,6 +334,7 @@ BEGIN
         ('haf_stats_backend.active_users_daily', 'ops', TRUE),
         ('haf_stats_app.app_config', 'daily_retention_days', TRUE),
         ('haf_stats_app.processor_group_progress', 'seconds', TRUE),
+        ('haf_stats_app.processor_group_progress', 'shards', TRUE),
         ('haf_stats_backend.comment_registry', 'community', TRUE),
         ('haf_stats_backend.account_custom_json_daily', 'op_bytes', TRUE),
         ('haf_stats_backend.account_custom_json_daily', 'rc_estimated', FALSE),
@@ -466,7 +467,7 @@ BEGIN
         RAISE EXCEPTION 'install: break-schema''s vote counts are not in account_vote_daily and post_engagement_votes, or its vote-only account_content_daily row is left';
     END IF;
 
-    RAISE NOTICE 'install verified: install-again re-applied all 21 guarded upgrades (14 columns back, rc_estimated and the three vote count columns gone, account_financial_daily recreated compact and empty, both custom_json rollups converted to custom_json_type_id with their rows) and rebuilt both daily tables on their retention window';
+    RAISE NOTICE 'install verified: install-again re-applied all 22 guarded upgrades (15 columns back, rc_estimated and the three vote count columns gone, account_financial_daily recreated compact and empty, both custom_json rollups converted to custom_json_type_id with their rows) and rebuilt both daily tables on their retention window';
 END
 $upgraded$;
 

@@ -554,7 +554,11 @@ CREATE TABLE IF NOT EXISTS haf_stats_app.processor_group_progress (
     last_block INT NOT NULL,
     -- Seconds process_processor_group took to apply the rows' blocks; NULL on a row written
     -- before the column existed.
-    seconds DOUBLE PRECISION
+    seconds DOUBLE PRECISION,
+    -- For a shard of the users or custom_json group, how many shards its group had when it
+    -- applied the rows (require_unchanged_shards); NULL for any other group, and on a row written
+    -- before the column existed.
+    shards SMALLINT
 );
 
 SELECT haf_stats_app.apply_schema_migration(
@@ -571,13 +575,27 @@ SELECT haf_stats_app.apply_schema_migration(
     'processor_group_progress.seconds'
 );
 
+SELECT haf_stats_app.apply_schema_migration(
+    NOT EXISTS (
+        SELECT 1
+        FROM pg_attribute AS a
+        WHERE
+            a.attrelid = 'haf_stats_app.processor_group_progress'::REGCLASS
+            AND a.attname = 'shards'
+            AND NOT a.attisdropped
+    ),
+    'ALTER TABLE haf_stats_app.processor_group_progress
+     ADD COLUMN IF NOT EXISTS shards SMALLINT',
+    'processor_group_progress.shards'
+);
+
 -- The custom_json group's shards, each a processor group of its own. The custom_json rollup's
 -- rows are keyed by account, and shard i applies the batch to the accounts whose id is i modulo
 -- the number of shards (process_custom_json): the shards write disjoint keys of
 -- account_custom_json_daily, so they run at once without conflicting upserts, and together
 -- they write what the whole group writes. The number is fixed here rather than by the sync's
 -- parallelism because a progress row names its shard: change it only with no batch in flight
--- (no processor_group_progress row).
+-- (no processor_group_progress row), which require_unchanged_shards enforces.
 DROP FUNCTION IF EXISTS haf_stats_app.custom_json_shards;
 CREATE OR REPLACE FUNCTION haf_stats_app.custom_json_shards()
 RETURNS TEXT []
@@ -596,7 +614,7 @@ $$;
 -- stand for them), which read every shard's rows and users_ops', are the last shard's, which
 -- process_block_range runs after users_ops and the other shards. So no two groups upsert the
 -- same row. One shard, named 'users', is the group unsharded. Change the number only with no
--- batch in flight.
+-- batch in flight (require_unchanged_shards).
 DROP FUNCTION IF EXISTS haf_stats_app.users_shards;
 CREATE OR REPLACE FUNCTION haf_stats_app.users_shards()
 RETURNS TEXT []
@@ -662,13 +680,57 @@ AS $$
            || ARRAY['network']::TEXT [];
 $$;
 
+-- Raises, naming the batch's progress rows, when a batch in flight was applied in part under
+-- other shards of the users or custom_json group than users_shards() and custom_json_shards()
+-- now name: a row of a shard the list no longer holds, or one written while its group had
+-- another number of shards. A shard's accounts are those whose id is its index modulo the number
+-- of shards, so either way some accounts' rows of the batch would be applied twice by a shard of
+-- the new list (the counts are additive) or by none, and finish_block_range would delete the
+-- rows that tell. A row written before the shards column existed is judged by its name alone.
+-- Unchanged shards, a batch in flight or not, pass.
+DROP FUNCTION IF EXISTS haf_stats_app.require_unchanged_shards;
+CREATE OR REPLACE FUNCTION haf_stats_app.require_unchanged_shards()
+RETURNS VOID
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    _changed TEXT;
+BEGIN
+    SELECT string_agg(format('%s shards now {%s}, in flight %s', f.name, array_to_string(f.shards, ', '), f.in_flight), '; ')
+    INTO _changed
+    FROM (
+        SELECT
+            g.name,
+            g.shards,
+            string_agg(
+                format('%s%s at %s..%s', p.group_name, ' (of ' || p.shards || ')', p.first_block, p.last_block),
+                ', ' ORDER BY p.group_name
+            ) AS in_flight,
+            bool_or(NOT p.group_name = ANY(g.shards) OR COALESCE(p.shards <> cardinality(g.shards), FALSE)) AS changed
+        FROM (
+            VALUES ('users', haf_stats_app.users_shards()), ('custom_json', haf_stats_app.custom_json_shards())
+        ) AS g (name, shards)
+        -- The group unsharded too: a row of 'users' or 'custom_json'.
+        JOIN haf_stats_app.processor_group_progress AS p ON p.group_name ~ ('^' || g.name || '(_[0-9]+)?$')
+        GROUP BY g.name, g.shards
+    ) AS f
+    WHERE f.changed;
+    IF _changed IS NOT NULL THEN
+        RAISE EXCEPTION 'haf_stats: the shards of a processor group changed with a batch in flight (%)', _changed
+            USING HINT = 'Change the number of shards only with no haf_stats_app.processor_group_progress row: install the shards the batch was applied under again and let the sync commit the batch first.';
+    END IF;
+END;
+$$;
+
 -- A batch in flight when custom_json was one group: what it applied, every shard has applied.
-INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds)
+INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds, shards)
 SELECT
     s.name,
     p.first_block,
     p.last_block,
-    p.seconds
+    p.seconds,
+    cardinality(haf_stats_app.custom_json_shards()) AS shards
 FROM haf_stats_app.processor_group_progress AS p
 CROSS JOIN unnest(haf_stats_app.custom_json_shards()) AS s (name)
 WHERE p.group_name = 'custom_json'
@@ -677,18 +739,23 @@ DELETE FROM haf_stats_app.processor_group_progress
 WHERE group_name = 'custom_json';
 
 -- Likewise a batch in flight when users was one group.
-INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds)
+INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds, shards)
 SELECT
     s.name,
     p.first_block,
     p.last_block,
-    p.seconds
+    p.seconds,
+    cardinality(haf_stats_app.users_shards()) AS shards
 FROM haf_stats_app.processor_group_progress AS p
 CROSS JOIN unnest(haf_stats_app.users_shards()) AS s (name)
 WHERE p.group_name = 'users' AND array_position(haf_stats_app.users_shards(), 'users') IS NULL
 ON CONFLICT (group_name) DO NOTHING;
 DELETE FROM haf_stats_app.processor_group_progress
 WHERE group_name = 'users' AND array_position(haf_stats_app.users_shards(), 'users') IS NULL;
+
+-- After the migrations above, which carry a batch in flight over to the current groups: an
+-- install that changes the shards under one fails here, before the sync can apply it.
+SELECT haf_stats_app.require_unchanged_shards();
 
 -- The first block of _first_block.._last_block that _group has still to apply, or NULL when it
 -- has applied all of them. A batch is delivered again from the block it started at, so a
@@ -1711,6 +1778,7 @@ BEGIN
     -- Serialises two calls for the same group (a worker of a coordinator that died, still
     -- running when the batch is delivered again), so the second reads the first's progress row.
     PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.processor_group_progress'), hashtext(_group));
+    PERFORM haf_stats_app.require_unchanged_shards();
     _from := haf_stats_app.processor_group_from(_group, _first_block, _last_block);
     IF _from IS NULL THEN
         RETURN;
@@ -1728,11 +1796,18 @@ BEGIN
     PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block, _shared, _first_block);
     PERFORM haf_stats_app.detach_shared_batch_stage(_shared);
 
-    INSERT INTO haf_stats_app.processor_group_progress AS p (group_name, first_block, last_block, seconds)
-    VALUES (_group, _first_block, _last_block, EXTRACT(EPOCH FROM clock_timestamp() - _started))
+    INSERT INTO haf_stats_app.processor_group_progress AS p (group_name, first_block, last_block, seconds, shards)
+    VALUES (
+        _group, _first_block, _last_block, EXTRACT(EPOCH FROM clock_timestamp() - _started),
+        CASE
+            WHEN _group = ANY(haf_stats_app.users_shards()) THEN cardinality(haf_stats_app.users_shards())
+            WHEN _group = ANY(haf_stats_app.custom_json_shards()) THEN cardinality(haf_stats_app.custom_json_shards())
+        END
+    )
     ON CONFLICT (group_name) DO UPDATE SET
         last_block = EXCLUDED.last_block,
-        seconds = p.seconds + EXCLUDED.seconds;
+        seconds = p.seconds + EXCLUDED.seconds,
+        shards = EXCLUDED.shards;
 END;
 $$;
 
@@ -1797,6 +1872,7 @@ BEGIN
     -- Every group in this session, skipping what a group already applied in a massive-sync
     -- batch that did not commit (processor_group_progress), e.g. when the parallel path is
     -- switched off after a crash.
+    PERFORM haf_stats_app.require_unchanged_shards();
     FOREACH _group IN ARRAY haf_stats_app.processor_groups() LOOP
         _from := haf_stats_app.processor_group_from(_group, _first_block, _last_block);
         IF _from IS NOT NULL THEN
