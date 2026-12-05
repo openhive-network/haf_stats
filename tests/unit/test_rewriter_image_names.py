@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -48,6 +49,7 @@ MIRROR_ORDER = ("haf_stats", NEW)
 IMG = "registry.example.com/hive/haf_stats"
 SHA = "0badc0de"
 TAG = "1.28.6"
+AIDEV_BRANCH = "aidev/integration"
 TIMEOUT = 60
 
 
@@ -71,6 +73,26 @@ def jobs() -> dict:
     Loader.add_constructor("!reference",
                            lambda loader, node: loader.construct_sequence(node))
     return y.load(CI.read_text(encoding="utf-8"), Loader=Loader)
+
+
+def _image_tag(jobs: dict[str, Any], branch: str | None) -> str:
+    """IMAGE_TAG as GitLab resolves it for a pipeline on `branch` (None: a tag pipeline).
+
+    The global value, unless the workflow rule naming `branch` exactly overrides it. Only
+    `$CI_COMMIT_SHORT_SHA` is expanded: it is the one variable these values may use.
+    """
+    value = jobs["variables"]["IMAGE_TAG"]
+    for rule in jobs["workflow"]["rules"]:
+        cond = rule.get("if", "")
+        if (branch is not None and cond == f'$CI_COMMIT_BRANCH == "{branch}"'
+                and "IMAGE_TAG" in (rule.get("variables") or {})):
+            value = rule["variables"]["IMAGE_TAG"]
+            break
+    return re.sub(r"\$\{?CI_COMMIT_SHORT_SHA\}?", SHA, value)
+
+
+def _expand(value: str, image_tag: str) -> str:
+    return value.replace("${CI_REGISTRY_IMAGE}", IMG).replace("${IMAGE_TAG}", image_tag)
 
 
 def _run_job(job: dict, tmp_path: Path, fail: str | None = None,
@@ -113,6 +135,7 @@ def _run_job(job: dict, tmp_path: Path, fail: str | None = None,
         "CI_COMMIT_SHA": SHA + "f" * 32,
         "CI_COMMIT_TITLE": "a title with spaces",
         "CI_JOB_STARTED_AT": "2026-09-16T00:00:00Z",
+        "IMAGE_TAG": SHA,
         "DOCKER_FAIL": fail or "",
         **ci_vars,
     })
@@ -232,11 +255,58 @@ def test_docker_build_rewriter_pushes_nothing_on_a_tag(jobs, tmp_path):
     assert pushed == {}, sorted(pushed)
 
 
+def test_image_tag_is_ci_prefixed_only_on_aidev_integration(jobs: dict[str, Any]) -> None:
+    """AIDEV's promote publishes <sha8> for aidev/integration; CI pushing the same tag
+    there replaced it (#192). Everywhere else the plain SHA stays, because publish_tag
+    and publish_latest pull it from the develop pipeline."""
+    assert _image_tag(jobs, AIDEV_BRANCH) == "ci-" + SHA
+    assert _image_tag(jobs, "develop") == SHA
+    assert _image_tag(jobs, None) == SHA
+
+
+def test_docker_build_rewriter_pushes_ci_tag_on_aidev_integration(
+        jobs: dict[str, Any], tmp_path: Path) -> None:
+    pushed, _ = _replay(_run_job(jobs["docker-build-rewriter"], tmp_path,
+                                 CI_COMMIT_BRANCH=AIDEV_BRANCH,
+                                 IMAGE_TAG=_image_tag(jobs, AIDEV_BRANCH)))
+    assert set(pushed) == _rewriter_refs("ci-" + SHA), sorted(pushed)
+
+
+def test_docker_build_pushes_the_tag_it_built(jobs: dict[str, Any]) -> None:
+    """docker-build's smoke runs need a real image, so it is not replayed; its build and
+    push lines are read instead."""
+    lines = [line for item in jobs["docker-build"]["script"] if isinstance(item, str)
+             for line in _shell_lines(item)]
+    built = []
+    for line in lines:
+        if line.startswith("docker build"):
+            words = shlex.split(line)
+            built += [words[i + 1] for i, w in enumerate(words) if w == "-t"]
+    pushed = [shlex.split(line)[-1] for line in lines if line.startswith("docker push")]
+    assert built == ["$CI_REGISTRY_IMAGE:$IMAGE_TAG"], built
+    assert pushed == built, pushed
+
+
+@pytest.mark.parametrize("job_name,var,repo", [
+    ("sync", "HAF_STATS_IMAGE", IMG),
+    ("sync", "HAF_STATS_REWRITER_IMAGE", f"{IMG}/{NEW}"),
+    ("reinstall-test", "HAF_STATS_IMAGE", IMG),
+    ("install-test", "HAF_STATS_IMAGE", IMG),
+])
+@pytest.mark.parametrize("branch", [AIDEV_BRANCH, "develop", None])
+def test_test_jobs_pull_the_pipelines_own_build(jobs: dict[str, Any], job_name: str, var: str,
+                                                repo: str, branch: str | None) -> None:
+    """A test lane on aidev/integration must exercise ci-<sha8>, the image its own
+    pipeline built, not the <sha8> AIDEV published."""
+    tag = _image_tag(jobs, branch)
+    assert _expand(jobs[job_name]["variables"][var], tag) == f"{repo}:{tag}"
+
+
 def test_sync_pins_the_new_name(jobs):
     """The only pre-release lane that pulls the rewriter. Left on the old name, it would
     say nothing about whether the new one was published."""
     assert (jobs["sync"]["variables"]["HAF_STATS_REWRITER_IMAGE"]
-            == "${CI_REGISTRY_IMAGE}/" + NEW + ":${CI_COMMIT_SHORT_SHA}")
+            == "${CI_REGISTRY_IMAGE}/" + NEW + ":${IMAGE_TAG}")
     # ...and no other compose file sync merges replaces it. An image: or build: on the
     # rewriter in an override wins over the interpolated default outright. (An earlier
     # revision pinned the `HAF_STATS_REWRITER_IMAGE=...` line sync writes into ci.env
