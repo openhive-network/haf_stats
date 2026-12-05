@@ -73,8 +73,8 @@ about its slowest chain, not the slowest ops part plus the slowest part after it
 stage's index and ANALYZE, which only the groups need, are the work of the one index step that
 finds every ops part in, beside its chain's reader parts rather than before them (#189); the
 others return at once. It holds a connection for each step running at once: at most three per
-chain, the twelve steps of the last level. Each step still commits on its own, so a failed step
-leaves the steps that committed, on its connection or another, to be reused when the range is
+chain, the 24 steps of the last level of haf_stats_app.shared_batch_ops_parts()'s eight chains.
+Each step still commits on its own, so a failed step leaves the steps that committed, on its connection or another, to be reused when the range is
 staged again; the steps after it in its chain do not run, those of the other chains do. The value is a number of seconds; 0 splits every staging.
 
 Each batch writes one line with the wall time of each of those four phases, as the driver

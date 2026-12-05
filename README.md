@@ -1203,6 +1203,21 @@ and on connections of their own (`tests/ci_shared_ops_parts_connections.sql`) th
 for nothing, an index step run before every part is in does nothing, and of two index steps at
 once one builds while the other waits for its lock, then finds the stage complete.
 
+That left staging the longest step still: at 62.7M on steem-20 (with #186, #189 and #190) a split
+staging took 8.5-10.8 s against 5.6-7.1 s for the groups, its slot round trip 0.07-0.14 s, its
+slowest ops part 5.2-6.7 s and its slowest reader parts 3.4-4.1 s
+([#191](https://gitlab.syncad.com/hive/haf_stats/-/issues/191)). The slot step is not where the
+time goes; the chains are, and each part's load is its share of the batch's blocks. So
+`haf_stats_app.shared_batch_ops_parts()` is now 8: the chains are as many, each about half as
+long, though each reader part still scans the whole ops table on its op id range. A split staging
+holds three connections per chain, 24 in all beside the groups' `HAF_STATS_SYNC_PARALLELISM`, but
+seven of the index steps return at once, so 17 steps work at once at the last level and 8 at the
+ops level. Below `HAF_STATS_SPLIT_STAGING_SECONDS` the staging is still one round trip on one
+connection. The fixtures of `tests/ci_shared_ops_parts_equality.sql` and
+`tests/ci_shared_ops_parts_connections.sql` are laid out for eight parts: uneven parts of 1 and 2
+blocks with multi-op transactions at their edges and an empty block, a part a block, a batch of
+two blocks where six parts load nothing, and the chains run at once or out of order.
+
 The comparison #148 asks for, at parallelism 1 and 5 with the same build on the same full-database
 snapshot over blocks 56.0–57.0M and 58–62M, is recorded on that issue once it has run on steem-20.
 
