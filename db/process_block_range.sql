@@ -919,15 +919,19 @@ END;
 $$;
 
 -- The number of parts each parted stage is loaded in, each a staging step ('ops_0', 'ops_1', ...).
--- Four: at 71M a batch's ops step took 6.6-8.4 s on its one connection, against about 4 s for
--- the slowest group and for each step of the level after it.
+-- Eight: with four, at 62.7M on steem-20 the ops parts' round trip took 5.2-6.7 s and the reader
+-- parts' 3.4-4.1 s, so a split staging took 8.5-10.8 s against 5.6-7.1 s for the slowest group,
+-- while the slot's took 0.07-0.14 s (#191). Each part's load is its share of the batch's blocks,
+-- so the chain scales about with 1/parts; what does not is each reader part's scan of the whole
+-- ops table on its op id range. A split staging holds three connections per chain beside the
+-- groups', 24 at its last level, of which the index steps but one return at once.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_ops_parts;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_ops_parts()
 RETURNS INT
 LANGUAGE sql
 IMMUTABLE
 AS $$
-    SELECT 4;
+    SELECT 8;
 $$;
 
 -- The stages loaded in shared_batch_ops_parts() parts, each part a staging step ('<stage>_<k>'),

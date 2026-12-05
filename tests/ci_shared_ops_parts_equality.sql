@@ -1,7 +1,7 @@
 -- The shared batch staging's ops stage, loaded in parts (stage_shared_batch's slot and ops_<k>
 -- steps, #171), against the session-local staging the single-session path reads
--- (prepare_batch_ops): over blocks 6630-6636, which the parts split unevenly (1, 2, 2 and 2
--- blocks), every staged row must be the same, as a multiset, but for the bodies the shared stage
+-- (prepare_batch_ops): over blocks 6630-6644, which the parts split unevenly (1 block, then 2 for
+-- each of the other seven), every staged row must be the same, as a multiset, but for the bodies the shared stage
 -- does not keep: the custom_json ops', but for the community one's. Each non-virtual op whose body
 -- is not kept, and no other, has its signers. No part completes the ops stage, whatever order the
 -- parts run in: an index step (ops_index_<k>, #189) run before every part is in does nothing, and
@@ -14,14 +14,16 @@
 -- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172) from the parted ops table, against
 -- prepare_batch_authored_ops, prepare_batch_exact_rc and prepare_batch_custom_json_ops: every staged
 -- row must be the same, as a multiset, and each stage is complete only once its last part is in.
--- Over four ranges:
+-- Over four ranges, written for shared_batch_ops_parts()'s eight parts:
 --
---   UNEVEN       6630-6636, the parts of 1, 2, 2 and 2 blocks above, with a multi-op transaction
---                with a recorded cost at each part's outer edges but the empty block 6633;
---   PART A BLOCK the rcexact fixture's blocks 6500-6503 (tests/ci_setup.sql: single-op and
---                multi-op transactions, custom_json ops with an id, signers with accounts);
---   EMPTY PARTS  its blocks 6502-6503, fewer blocks than parts: parts 0 and 2 load nothing;
---   CHAINED      6630-6635 staged as the chains of shared_batch_stage_chains() (#177), the last
+--   UNEVEN       6630-6644, the parts of 1, 2, 2, 2, 2, 2, 2 and 2 blocks above, each with a
+--                custom_json op in a transaction with a recorded cost, and a multi-op transaction
+--                at its outer edges but the empty block 6633;
+--   PART A BLOCK 6637-6644, every block with authored ops and some transaction of several ops;
+--   EMPTY PARTS  the rcexact fixture's blocks 6502-6503 (tests/ci_setup.sql: single-op and
+--                multi-op transactions, custom_json ops with an id, signers with accounts), fewer
+--                blocks than parts: only parts 3 and 7 load anything;
+--   CHAINED      6630-6638 staged as the chains of shared_batch_stage_chains() (#177), the last
 --                chain first: ops part k, then the ops stage's index step k and authored_ops' and
 --                exact_rc's part k, each before the ops parts of the chains after it, so the ops
 --                stage is not complete until the first chain's index step.
@@ -52,7 +54,15 @@ INSERT INTO hafd.blocks (num, created_at) VALUES
 (6633, '2021-10-08 00:00:03'),
 (6634, '2021-10-08 00:00:06'),
 (6635, '2021-10-08 00:00:09'),
-(6636, '2021-10-08 00:00:12');
+(6636, '2021-10-08 00:00:12'),
+(6637, '2021-10-08 00:00:15'),
+(6638, '2021-10-08 00:00:18'),
+(6639, '2021-10-08 00:00:21'),
+(6640, '2021-10-08 00:00:24'),
+(6641, '2021-10-08 00:00:27'),
+(6642, '2021-10-08 00:00:30'),
+(6643, '2021-10-08 00:00:33'),
+(6644, '2021-10-08 00:00:36');
 
 INSERT INTO hafd.accounts (id, name) VALUES
 (971001, 'sop-alice'), (971002, 'sop-bob'), (971003, 'sop-carol'), (971004, 'sop-dave')
@@ -60,7 +70,7 @@ ON CONFLICT DO NOTHING;
 
 -- Block 6633 holds no operation. Each other block holds non-virtual ops, a staged virtual op or
 -- the unstaged one; the first and last blocks' ops sit at the parts' outer edges, and so does a
--- transaction of more than one op in each of 6630, 6631, 6632, 6634, 6635 and 6636.
+-- transaction of more than one op in each block but 6633, 6640 and 6642.
 INSERT INTO hafd.operations (id, op_type_id, body_value, trx_in_block) VALUES
 (hafd.operation_id(6630, 0), 1, '{"voter": "sop-alice", "author": "sop-bob", "permlink": "p", "weight": 10000}', 0),
 (hafd.operation_id(6630, 1), 18, '{"id": "follow", "json": "[]", "required_auths": [], "required_posting_auths": ["sop-alice"]}', 1),
@@ -79,7 +89,27 @@ INSERT INTO hafd.operations (id, op_type_id, body_value, trx_in_block) VALUES
 (hafd.operation_id(6635, 2), 1, '{"voter": "sop-alice", "author": "sop-bob", "permlink": "t", "weight": 700}', 0),
 (hafd.operation_id(6636, 0), 18, '{"id": "follow", "json": "[1]", "required_auths": [], "required_posting_auths": ["sop-dave"]}', 0),
 (hafd.operation_id(6636, 9), 1, '{"voter": "sop-dave", "author": "sop-carol", "permlink": "r", "weight": 100}', 1),
-(hafd.operation_id(6636, 10), 2, '{"from": "sop-carol", "to": "sop-bob", "amount": "3.000 HIVE", "memo": ""}', 1);
+(hafd.operation_id(6636, 10), 2, '{"from": "sop-carol", "to": "sop-bob", "amount": "3.000 HIVE", "memo": ""}', 1),
+(hafd.operation_id(6637, 0), 18, '{"id": "follow", "json": "[3]", "required_auths": [], "required_posting_auths": ["sop-bob"]}', 0),
+(hafd.operation_id(6637, 1), 1, '{"voter": "sop-bob", "author": "sop-alice", "permlink": "u", "weight": 2500}', 0),
+(hafd.operation_id(6637, 2), 64, '{"producer": "sop-alice", "vesting_shares": "2.000000 VESTS"}', -1),
+(hafd.operation_id(6638, 1), 2, '{"from": "sop-dave", "to": "sop-alice", "amount": "4.000 HIVE", "memo": ""}', 0),
+(hafd.operation_id(6638, 2), 1, '{"voter": "sop-carol", "author": "sop-dave", "permlink": "v", "weight": 1500}', 1),
+(hafd.operation_id(6638, 3), 18, '{"id": "sm_claim_daily", "json": "{}", "required_auths": ["sop-carol"], "required_posting_auths": []}', 1),
+(hafd.operation_id(6639, 0), 1, '{"voter": "sop-alice", "author": "sop-dave", "permlink": "w", "weight": 800}', 0),
+(hafd.operation_id(6639, 1), 18, '{"id": "follow", "json": "[4]", "required_auths": [], "required_posting_auths": ["sop-alice"]}', 0),
+(hafd.operation_id(6640, 1), 97, '{"ci": "unstaged"}', -1),
+(hafd.operation_id(6640, 2), 2, '{"from": "sop-bob", "to": "sop-carol", "amount": "5.000 HIVE", "memo": ""}', 0),
+(hafd.operation_id(6641, 0), 18, '{"id": "follow", "json": "[5]", "required_auths": [], "required_posting_auths": ["sop-carol"]}', 0),
+(hafd.operation_id(6641, 1), 2, '{"from": "sop-carol", "to": "sop-dave", "amount": "6.000 HIVE", "memo": ""}', 0),
+(hafd.operation_id(6642, 1), 1, '{"voter": "sop-dave", "author": "sop-bob", "permlink": "x", "weight": 900}', 0),
+(hafd.operation_id(6642, 2), 86, '{"producer": "sop-bob"}', -1),
+(hafd.operation_id(6642, 3), 2, '{"from": "sop-dave", "to": "sop-carol", "amount": "7.000 HIVE", "memo": ""}', 1),
+(hafd.operation_id(6643, 0), 1, '{"voter": "sop-bob", "author": "sop-carol", "permlink": "y", "weight": 600}', 0),
+(hafd.operation_id(6643, 1), 2, '{"from": "sop-alice", "to": "sop-bob", "amount": "8.000 HIVE", "memo": ""}', 1),
+(hafd.operation_id(6643, 2), 18, '{"id": "sm_claim_daily", "json": "{}", "required_auths": [], "required_posting_auths": ["sop-alice"]}', 1),
+(hafd.operation_id(6644, 8), 18, '{"id": "follow", "json": "[6]", "required_auths": [], "required_posting_auths": ["sop-dave"]}', 0),
+(hafd.operation_id(6644, 9), 1, '{"voter": "sop-dave", "author": "sop-alice", "permlink": "z", "weight": 400}', 0);
 
 -- Every transaction has a recorded cost but one, whose ops keep the estimate.
 INSERT INTO hafd.transactions (block_num, trx_in_block, rc_cost) VALUES
@@ -90,7 +120,18 @@ INSERT INTO hafd.transactions (block_num, trx_in_block, rc_cost) VALUES
 (6634, 0, 120000000),
 (6635, 0, NULL),
 (6636, 0, 80000000),
-(6636, 1, 1000001);
+(6636, 1, 1000001),
+(6637, 0, 210000000),
+(6638, 0, 60000000),
+(6638, 1, 330000002),
+(6639, 0, 140000000),
+(6640, 0, 70000000),
+(6641, 0, 260000001),
+(6642, 0, 45000000),
+(6642, 1, NULL),
+(6643, 0, 90000000),
+(6643, 1, 500000003),
+(6644, 0, 110000000);
 
 SET ROLE haf_stats_owner;
 
@@ -132,7 +173,7 @@ BEGIN
                                  'custom_json_ops', 'custom_json_ops_0', 'authored_ops_' || _parts, 'exact_rc_01',
                                  'ops_index', 'ops_index_' || _parts, 'ops_index_01', 'index_0'] LOOP
         BEGIN
-            PERFORM haf_stats_app.stage_shared_batch(_step, 6630, 6636);
+            PERFORM haf_stats_app.stage_shared_batch(_step, 6630, 6644);
             RAISE EXCEPTION 'FAIL: the staging step % was accepted', _step;
         EXCEPTION WHEN raise_exception THEN
             IF SQLERRM <> format('haf_stats: unknown batch staging step %s', _step) THEN
@@ -141,18 +182,18 @@ BEGIN
         END;
     END LOOP;
 
-    PERFORM haf_stats_app.stage_shared_batch('slot', 6630, 6636);
+    PERFORM haf_stats_app.stage_shared_batch('slot', 6630, 6644);
     SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
-    WHERE m.stage = 'slot' AND m.first_block = 6630 AND m.last_block = 6636;
+    WHERE m.stage = 'slot' AND m.first_block = 6630 AND m.last_block = 6644;
     IF _slot IS NULL THEN
-        RAISE EXCEPTION 'FAIL: the slot step claimed no slot for 6630-6636';
+        RAISE EXCEPTION 'FAIL: the slot step claimed no slot for 6630-6644';
     END IF;
 
     -- The last part first, the first part last; before each, its index step, which finds a part
     -- missing.
     SELECT array_agg(k ORDER BY k DESC) INTO _order FROM generate_series(0, _parts - 1) AS k;
     FOREACH _part IN ARRAY _order LOOP
-        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6636);
+        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6644);
         IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops') THEN
             RAISE EXCEPTION 'FAIL: the ops stage was marked complete before part % was staged', _part;
         END IF;
@@ -160,7 +201,7 @@ BEGIN
                    WHERE i.indrelid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS) THEN
             RAISE EXCEPTION 'FAIL: the ops table has an index before part % was staged', _part;
         END IF;
-        PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, 6630, 6636);
+        PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, 6630, 6644);
     END LOOP;
     -- Every part is in, and no part completes the stage: its index steps do, once.
     IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops')
@@ -169,15 +210,15 @@ BEGIN
         RAISE EXCEPTION 'FAIL: the ops stage was marked complete, or its table indexed, by its parts';
     END IF;
     FOREACH _part IN ARRAY _order LOOP
-        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6636);
+        PERFORM haf_stats_app.stage_shared_batch('ops_index_' || _part, 6630, 6644);
     END LOOP;
     IF (SELECT count(*) FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops') <> 1 THEN
-        RAISE EXCEPTION 'FAIL: the ops stage of 6630-6636 has % markers after its index steps, not 1',
+        RAISE EXCEPTION 'FAIL: the ops stage of 6630-6644 has % markers after its index steps, not 1',
             (SELECT count(*) FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops');
     END IF;
     IF NOT EXISTS (
         SELECT FROM haf_stats_app.shared_batch_marker AS m
-        WHERE m.slot = _slot AND m.stage = 'ops' AND m.first_block = 6630 AND m.last_block = 6636
+        WHERE m.slot = _slot AND m.stage = 'ops' AND m.first_block = 6630 AND m.last_block = 6644
           AND m.op_types = haf_stats_app.batch_op_types(NULL)
     ) THEN
         RAISE EXCEPTION 'FAIL: the ops stage is not marked complete, with the full set''s op types, after its % parts', _parts;
@@ -193,14 +234,14 @@ BEGIN
           WHERE c.oid = format('haf_stats_app.%I', 'shared_batch_ops_' || _slot)::REGCLASS) <> _rows THEN
         RAISE EXCEPTION 'FAIL: the ops table is not indexed on (op_type_id, op_id) and analyzed once its stage is complete';
     END IF;
-    PERFORM haf_stats_app.stage_shared_batch('ops_1', 6630, 6636);
+    PERFORM haf_stats_app.stage_shared_batch('ops_1', 6630, 6644);
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot) INTO _n;
     IF _n <> _rows THEN
         RAISE EXCEPTION 'FAIL: part 1 run again changed the staged rows from % to %', _rows, _n;
     END IF;
 
     EXECUTE format('CREATE TEMP TABLE ci_shared_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
-    PERFORM haf_stats_app.prepare_batch_ops(6630, 6636);
+    PERFORM haf_stats_app.prepare_batch_ops(6630, 6644);
     -- prepare_batch_ops' rows, with no body for the custom_json ops but the community one: every
     -- other fixture type is one a processor reads the body of.
     CREATE TEMP TABLE ci_expected_ops AS
@@ -223,8 +264,8 @@ BEGIN
     IF _n <> 0 THEN
         RAISE EXCEPTION 'FAIL: the parted shared ops stage differs from prepare_batch_ops, bodies pruned, in % rows', _n;
     END IF;
-    IF (SELECT count(*) FROM ci_shared_ops WHERE body_value IS NULL) <> 5 THEN
-        RAISE EXCEPTION 'FAIL: the parted shared ops stage pruned % bodies, not the 5 non-community custom_json ops''',
+    IF (SELECT count(*) FROM ci_shared_ops WHERE body_value IS NULL) <> 11 THEN
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage pruned % bodies, not the 11 non-community custom_json ops''',
             (SELECT count(*) FROM ci_shared_ops WHERE body_value IS NULL);
     END IF;
     SELECT count(*) INTO _n FROM ci_shared_ops AS s
@@ -233,9 +274,9 @@ BEGIN
     IF _n <> 0 THEN
         RAISE EXCEPTION 'FAIL: % shared ops have signers though virtual or keeping their body, or none though neither', _n;
     END IF;
-    -- Every fixture op but the unstaged virtual one.
-    IF _rows <> 17 THEN
-        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 17', _rows;
+    -- Every fixture op but the two unstaged virtual ones.
+    IF _rows <> 36 THEN
+        RAISE EXCEPTION 'FAIL: the parted shared ops stage holds % rows, not 36', _rows;
     END IF;
     RAISE NOTICE 'the ops stage staged in % parts holds the same % rows as prepare_batch_ops', _parts, _rows;
 END;
@@ -374,49 +415,49 @@ BEGIN
     -- UNEVEN: every part's sub-range has rows of each stage, from the transactions at its edges,
     -- and the shares split the multi-op transactions with a recorded cost.
     _exact := 0;
-    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6630, 6636) LOOP
+    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6630, 6644) LOOP
         IF _p.part_from > _p.part_to OR _p.authored_ops = 0 OR _p.exact_rc = 0 OR _p.custom_json_ops = 0 THEN
             RAISE EXCEPTION 'FAIL: uneven: part % (blocks %-%) staged % authored_ops, % exact_rc and % custom_json_ops rows with a share; none may be empty',
                 _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc, _p.custom_json_ops;
         END IF;
         _exact := _exact + _p.exact_rc;
     END LOOP;
-    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6630 AND 6636 AND rc_cost IS NOT NULL) THEN
-        RAISE EXCEPTION 'FAIL: uneven: the % exact_rc rows of 6630-6636 split no transaction', _exact;
+    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6630 AND 6644 AND rc_cost IS NOT NULL) THEN
+        RAISE EXCEPTION 'FAIL: uneven: the % exact_rc rows of 6630-6644 split no transaction', _exact;
     END IF;
-    RAISE NOTICE 'uneven: authored_ops, exact_rc and custom_json_ops staged in % parts of 1, 2, 2 and 2 blocks hold prepare_batch_*''s rows', _parts;
+    RAISE NOTICE 'uneven: authored_ops, exact_rc and custom_json_ops staged in % parts of 1, 2, 2, 2, 2, 2, 2 and 2 blocks hold prepare_batch_*''s rows', _parts;
 
     -- PART A BLOCK: every block has authored ops, and some transaction is split between several
     -- ops.
     _exact := 0;
-    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6500, 6503) LOOP
+    FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6637, 6644) LOOP
         IF _p.part_from <> _p.part_to OR _p.authored_ops = 0 OR _p.exact_rc = 0 THEN
             RAISE EXCEPTION 'FAIL: a part a block: part % (blocks %-%) staged % authored_ops and % exact_rc rows',
                 _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc;
         END IF;
         _exact := _exact + _p.exact_rc;
     END LOOP;
-    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6500 AND 6503 AND rc_cost IS NOT NULL) THEN
-        RAISE EXCEPTION 'FAIL: a part a block: the % exact_rc rows of 6500-6503 split no transaction', _exact;
+    IF _exact <= (SELECT count(*) FROM hafd.transactions WHERE block_num BETWEEN 6637 AND 6644 AND rc_cost IS NOT NULL) THEN
+        RAISE EXCEPTION 'FAIL: a part a block: the % exact_rc rows of 6637-6644 split no transaction', _exact;
     END IF;
     RAISE NOTICE 'a part a block: authored_ops, exact_rc and custom_json_ops staged in % parts hold prepare_batch_*''s rows', _parts;
 
-    -- EMPTY PARTS: parts 0 and 2 have no block, so no row; 1 and 3 a block each, with rows of
-    -- each stage.
+    -- EMPTY PARTS: parts 3 and 7 have a block each, with rows of each stage; the others no block,
+    -- so no row.
     FOR _p IN SELECT * FROM pg_temp.ci_readers_staged(6502, 6503) LOOP
-        IF (_p.part IN (0, 2)) <> (_p.part_from > _p.part_to)
-           OR (_p.part IN (0, 2)) <> (_p.authored_ops + _p.exact_rc + _p.custom_json_ops = 0)
-           OR (_p.part IN (1, 3) AND (_p.authored_ops = 0 OR _p.exact_rc = 0 OR _p.custom_json_ops = 0)) THEN
+        IF (_p.part NOT IN (3, 7)) <> (_p.part_from > _p.part_to)
+           OR (_p.part NOT IN (3, 7)) <> (_p.authored_ops + _p.exact_rc + _p.custom_json_ops = 0)
+           OR (_p.part IN (3, 7) AND (_p.authored_ops = 0 OR _p.exact_rc = 0 OR _p.custom_json_ops = 0)) THEN
             RAISE EXCEPTION 'FAIL: empty parts: part % (blocks %-%) staged % authored_ops, % exact_rc and % custom_json_ops rows with a share',
                 _p.part, _p.part_from, _p.part_to, _p.authored_ops, _p.exact_rc, _p.custom_json_ops;
         END IF;
     END LOOP;
-    RAISE NOTICE 'empty parts: authored_ops, exact_rc and custom_json_ops staged in % parts, two of them empty, hold prepare_batch_*''s rows', _parts;
+    RAISE NOTICE 'empty parts: authored_ops, exact_rc and custom_json_ops staged in % parts, six of them empty, hold prepare_batch_*''s rows', _parts;
 
-    -- CHAINED: parts of 1, 2, 1 and 2 blocks, part 2 the empty block 6633.
+    -- CHAINED: parts of a block each but the last, of 2, part 3 the empty block 6633.
     IF (SELECT sum(authored_ops) = 0 OR sum(exact_rc) = 0 OR sum(custom_json_ops) = 0
-        FROM pg_temp.ci_readers_staged(6630, 6635, TRUE)) THEN
-        RAISE EXCEPTION 'FAIL: chained: a stage of 6630-6635 is empty';
+        FROM pg_temp.ci_readers_staged(6630, 6638, TRUE)) THEN
+        RAISE EXCEPTION 'FAIL: chained: a stage of 6630-6638 is empty';
     END IF;
     RAISE NOTICE 'chained: authored_ops, exact_rc and custom_json_ops staged in % chains, each before the next chain''s ops part, hold prepare_batch_*''s rows', _parts;
 END;
@@ -425,7 +466,7 @@ $readers$;
 -- HAF's shared operation stage (haf#561, #182, #183). The sections above stage on a HAF without
 -- it, as CI's is: no hive.app_attach_staged_operations, so the ops parts copy from hafd.operations.
 -- Here, first, that every one of their markers says so ('own'), and that nothing attaches or joins
--- a stage there. Then blocks 6500-6636 (both fixtures above) are staged and every processor group
+-- a stage there. Then blocks 6500-6644 (both fixtures above) are staged and every processor group
 -- applies them: the slot step, the ops parts, then the index steps and the reader parts, and each group through
 -- process_processor_group, as the parallel sync runs them; every group but financial, whose
 -- processor this lane does not load (it reads only the ops stage, whose rows are compared here):
@@ -455,10 +496,10 @@ RESET ROLE;
 DO $absent$
 BEGIN
     IF haf_stats_app.haf_operation_stage_consumer() IS NOT NULL
-       OR haf_stats_app.attach_haf_operation_stage(6630, 6636) IS NOT NULL THEN
+       OR haf_stats_app.attach_haf_operation_stage(6630, 6644) IS NOT NULL THEN
         RAISE EXCEPTION 'FAIL: without hive.app_attach_staged_operations, HAF''s operation stage was found usable';
     END IF;
-    PERFORM haf_stats_app.join_haf_operation_stage(6630, 6636);
+    PERFORM haf_stats_app.join_haf_operation_stage(6630, 6644);
     IF NOT EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m WHERE m.stage = 'ops')
        OR EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
                   WHERE (m.stage IN ('slot', 'ops') OR m.stage ~ '^ops_[0-9]+$') <> COALESCE(m.ops_source = 'own', FALSE)
@@ -569,7 +610,7 @@ SAVEPOINT ci_haf_stage;
 SET ROLE haf_stats_owner;
 SELECT s.ops_source AS own_source, s.staged AS own_staged, s.copied AS own_copied, s.attaches AS own_attaches,
        pg_temp.ci_written() AS own_written
-FROM pg_temp.ci_sync(6500, 6636) AS s \gset
+FROM pg_temp.ci_sync(6500, 6644) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
@@ -621,12 +662,12 @@ SELECT set_config('ci.haf_stage_last', '2147483647', FALSE);
 DO $consumer$
 BEGIN
     IF haf_stats_app.haf_operation_stage_consumer() IS DISTINCT FROM FALSE
-       OR haf_stats_app.attach_haf_operation_stage(6500, 6636) IS NOT NULL THEN
+       OR haf_stats_app.attach_haf_operation_stage(6500, 6644) IS NOT NULL THEN
         RAISE EXCEPTION 'FAIL: HAF''s stage was attached before haf_stats was a consumer of it';
     END IF;
-    PERFORM haf_stats_app.join_haf_operation_stage(6500, 6636);
+    PERFORM haf_stats_app.join_haf_operation_stage(6500, 6644);
     IF haf_stats_app.haf_operation_stage_consumer() IS DISTINCT FROM TRUE
-       OR haf_stats_app.attach_haf_operation_stage(6500, 6636) IS NULL THEN
+       OR haf_stats_app.attach_haf_operation_stage(6500, 6644) IS NULL THEN
         RAISE EXCEPTION 'FAIL: join_haf_operation_stage did not make haf_stats a consumer of HAF''s stage';
     END IF;
 END;
@@ -655,7 +696,7 @@ $revoke$;
 SET ROLE haf_stats_owner;
 SELECT s.ops_source AS stage_source, s.staged AS stage_staged, s.copied AS stage_copied, s.attaches AS stage_attaches,
        pg_temp.ci_written() AS stage_written
-FROM pg_temp.ci_sync(6500, 6636) AS s \gset
+FROM pg_temp.ci_sync(6500, 6644) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
@@ -664,7 +705,7 @@ SELECT set_config('ci.haf_stage_last', '2147483647', FALSE);
 UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
 SELECT s.ops_source AS gone_source, s.staged AS gone_staged, s.copied AS gone_copied, s.attaches AS gone_attaches,
        pg_temp.ci_written() AS gone_written
-FROM pg_temp.ci_sync(6500, 6636, 0) AS s \gset
+FROM pg_temp.ci_sync(6500, 6644, 0) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
@@ -673,7 +714,7 @@ SELECT set_config('ci.haf_stage_last', '2147483647', FALSE);
 UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
 SELECT s.ops_source AS split_source, s.staged AS split_staged, s.copied AS split_copied, s.attaches AS split_attaches,
        pg_temp.ci_written() AS split_written
-FROM pg_temp.ci_sync(6500, 6636, 6600) AS s \gset
+FROM pg_temp.ci_sync(6500, 6644, 6600) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
@@ -682,7 +723,7 @@ SELECT set_config('ci.haf_stage_last', '6600', FALSE);
 UPDATE hafd.contexts SET operation_stage_consumer = TRUE WHERE name = 'haf_stats';
 SELECT s.ops_source AS part_source, s.staged AS part_staged, s.copied AS part_copied, s.attaches AS part_attaches,
        pg_temp.ci_written() AS part_written
-FROM pg_temp.ci_sync(6500, 6636) AS s \gset
+FROM pg_temp.ci_sync(6500, 6644) AS s \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT ci_haf_stage;
 
@@ -717,18 +758,18 @@ BEGIN
             RAISE EXCEPTION 'FAIL: %: % ops rows were copied into the slot, not own''s %', _run.name, _run.copied, _own.copied;
         END IF;
         -- The slot step's attach of the batch, then, once it covered the batch, each ops part's of
-        -- its sub-range, as stage_shared_batch splits it: 137 blocks into parts of 34-35.
-        _attaches := CASE WHEN _run.slot_last IS NOT NULL THEN '6500-6636:' || (6636 <= _run.slot_last) END;
-        IF 6636 <= _run.slot_last THEN
+        -- its sub-range, as stage_shared_batch splits it: 145 blocks into parts of 18-19.
+        _attaches := CASE WHEN _run.slot_last IS NOT NULL THEN '6500-6644:' || (6644 <= _run.slot_last) END;
+        IF 6644 <= _run.slot_last THEN
             SELECT _attaches || string_agg(',' || f || '-' || t || ':' || (t <= _run.parts_last), '' ORDER BY k)
             INTO _attaches
             FROM generate_series(0, _parts - 1) AS k
-            CROSS JOIN LATERAL (SELECT 6500 + 137 * k / _parts AS f, 6500 + 137 * (k + 1) / _parts - 1 AS t) AS r;
+            CROSS JOIN LATERAL (SELECT 6500 + 145 * k / _parts AS f, 6500 + 145 * (k + 1) / _parts - 1 AS t) AS r;
         END IF;
         IF _run.attaches IS DISTINCT FROM COALESCE(_attaches, '') THEN
             RAISE EXCEPTION 'FAIL: %: HAF''s stage was attached as %, not as %', _run.name, _run.attaches, COALESCE(_attaches, '');
         END IF;
-        IF _run.name = 'part gone' AND (_run.attaches !~ ':true,[^,]*:false' OR _run.attaches !~ '^6500-6636:true,[^,]*:true') THEN
+        IF _run.name = 'part gone' AND (_run.attaches !~ ':true,[^,]*:false' OR _run.attaches !~ '^6500-6644:true,[^,]*:true') THEN
             RAISE EXCEPTION 'FAIL: part gone: the stub did not cover some ops parts and not others: %', _run.attaches;
         END IF;
         IF _run.staged <> _own.staged THEN
@@ -737,7 +778,7 @@ BEGIN
         IF _run.written <> _own.written THEN
             RAISE EXCEPTION 'FAIL: %: the groups wrote other rows than own''s:%', _run.name, E'\n' || _run.written || 'own:' || E'\n' || _own.written;
         END IF;
-        RAISE NOTICE '%: blocks 6500-6636 copied from % (attaches: %), the staged rows and the groups'' tables equal own''s', _run.name, _run.source, _run.attaches;
+        RAISE NOTICE '%: blocks 6500-6644 copied from % (attaches: %), the staged rows and the groups'' tables equal own''s', _run.name, _run.source, _run.attaches;
     END LOOP;
 END;
 $compare$;
