@@ -90,6 +90,14 @@ variables:
   # find_haf_image) and this app commit, so any change to either invalidates it.
   APP_SYNC_CACHE_TYPE: "haf_haf_stats_sync"
   APP_CACHE_KEY: "${HAF_COMMIT}_${CI_COMMIT_SHORT_SHA}"
+
+  # The tag this pipeline's two image builds push and its test jobs pull. AIDEV's
+  # promote publishes <registry>/haf_stats{,/postgrest-rewriter}:<sha8> for
+  # aidev/integration itself (.aidev/project.yaml publish:), so the workflow rule for
+  # that branch moves CI's build to ci-<sha8> -- otherwise whichever pushes last owns
+  # the tag (#192, as hafah#132). Every other branch keeps the plain SHA, which
+  # publish_tag and publish_latest pull from the develop pipeline.
+  IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}"
   DATA_CACHE_HAF_PREFIX: "/cache/replay_data_haf"
   DATA_CACHE_NFS_PREFIX: "/nfs/ci-cache"
   BLOCK_LOG_SOURCE_DIR_5M: "/blockchain/block_log_5m"
@@ -124,7 +132,8 @@ variables:
 
 # AIDEV branches (ai/*, session/*) and pushes to aidev/integration run no
 # pipeline: AIDEV verifies them through .aidev/project.yaml. A pipeline started
-# from the web UI or the API still runs on aidev/integration (e.g. for its MR).
+# from the web UI or the API still runs on aidev/integration (e.g. for its MR), and
+# pushes and tests ci-<sha8> rather than the <sha8> AIDEV publishes (see IMAGE_TAG).
 # The last two rules are the included Branch-Pipelines template's, which this
 # block replaces.
 workflow:
@@ -133,6 +142,9 @@ workflow:
     when: never
   - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
     when: never
+  - if: $CI_COMMIT_BRANCH == "aidev/integration"
+    variables:
+      IMAGE_TAG: "ci-${CI_COMMIT_SHORT_SHA}"
   - if: $CI_COMMIT_TAG
   - if: $CI_COMMIT_BRANCH
 
@@ -629,7 +641,7 @@ docker-build:
   before_script:
   - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
   script:
-  - docker build --build-arg GIT_HASH="$CI_COMMIT_SHORT_SHA" -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+  - docker build --build-arg GIT_HASH="$CI_COMMIT_SHORT_SHA" -t "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
     .
     # Smoke-run the image (#57). Be precise about the gap this closes, because an
     # earlier revision of this comment overstated it: the `sync` job DOES start
@@ -652,7 +664,7 @@ docker-build:
     # hang here rather than fail. A unit test covers it instead.
   - |
     set -e
-    IMG="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    IMG="$CI_REGISTRY_IMAGE:$IMAGE_TAG"
     # CAPTURES instead of streaming, and that is not cosmetic. Five call sites below
     # did `expect_ok ... | grep -q X`. grep -q exits the instant it matches, so the
     # pipe closes while the producer is still writing, and the producer takes EPIPE.
@@ -875,7 +887,7 @@ docker-build:
     # bytes. `latest` gets the same treatment in publish_latest, for the same reason.
   - |
     if [ -z "${CI_COMMIT_TAG:-}" ]; then
-      docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+      docker push "$CI_REGISTRY_IMAGE:$IMAGE_TAG"
     fi
   rules:
     # Branches AND tags. Workflows/Branch-Pipelines.gitlab-ci.yml creates pipelines
@@ -998,14 +1010,14 @@ docker-build-rewriter:
   script:
   - docker build -f Dockerfile.rewriter --build-arg GIT_COMMIT_SHA="$CI_COMMIT_SHA"
     --build-arg GIT_CURRENT_BRANCH="${CI_COMMIT_BRANCH:-}" --build-arg GIT_LAST_LOG_MESSAGE="$CI_COMMIT_TITLE"
-    --build-arg BUILD_TIME="$CI_JOB_STARTED_AT" -t "$CI_REGISTRY_IMAGE/postgrest-rewriter:$CI_COMMIT_SHORT_SHA"
+    --build-arg BUILD_TIME="$CI_JOB_STARTED_AT" -t "$CI_REGISTRY_IMAGE/postgrest-rewriter:$IMAGE_TAG"
     .
     # Branch pipelines only -- see the long note in docker-build. This image is the one
     # that makes the rebuild-is-not-the-same-bytes problem provable rather than
     # theoretical, because BUILD_TIME above lands in an OCI label.
   - |
     if [ -z "${CI_COMMIT_TAG:-}" ]; then
-      docker push "$CI_REGISTRY_IMAGE/postgrest-rewriter:$CI_COMMIT_SHORT_SHA"
+      docker push "$CI_REGISTRY_IMAGE/postgrest-rewriter:$IMAGE_TAG"
     fi
   rules:
     # Branches and tags, same as docker-build, and for the SAME surviving reason:
@@ -1104,7 +1116,7 @@ sync:
     DOCKER_HOST: tcp://docker:2376
     DOCKER_CERT_PATH: /certs/client
     DOCKER_TLS_VERIFY: "1"
-    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${IMAGE_TAG}"
     # Pin THIS COMMIT's rewriter, under the new name (#83). docker-build-rewriter pushes
     # it on a branch pipeline; on a tag pipeline it is the image the develop pipeline
     # published for the same commit, because the build jobs no longer push on a tag. An
@@ -1124,7 +1136,7 @@ sync:
     # earlier revision also said detect_changes skips sync for docs/tests-only commits.
     # It does not: sync has no rules, AUTO_SKIP_SYNC only prints a banner in the
     # template's cache lookup, and the cache key includes the commit SHA.)
-    HAF_STATS_REWRITER_IMAGE: "${CI_REGISTRY_IMAGE}/postgrest-rewriter:${CI_COMMIT_SHORT_SHA}"
+    HAF_STATS_REWRITER_IMAGE: "${CI_REGISTRY_IMAGE}/postgrest-rewriter:${IMAGE_TAG}"
     POSTGREST_IMAGE: "registry.gitlab.syncad.com/hive/haf_api_node/postgrest:latest"
     POSTGRES_ACCESS: "postgresql://haf_admin@docker:5432/haf_block_log"
     COMPOSE_OPTIONS_STRING: "--env-file ci.env --file docker-compose.yml --file overrides/ci.yml
@@ -1443,7 +1455,7 @@ reinstall-test:
     # Inherited needs cover detect_changes/find_haf_image/sync, and sync needs
     # docker-build -- so on a fresh pipeline the per-commit tag always exists. Named
     # explicitly anyway: this and install-test are the only test-stage jobs that pull
-    # ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}, and the sibling lanes replay from the
+    # ${CI_REGISTRY_IMAGE}:${IMAGE_TAG}, and the sibling lanes replay from the
     # cached datadir without an app image. On a single-job retry of an old pipeline
     # after registry cleanup has reaped that tag, this job alone dies on the pull.
     # haf_stats#51 was this class against hive/haf's registry.
@@ -1470,7 +1482,7 @@ reinstall-test:
     # The other test jobs never need this (the ci-test stack has no haf_stats
     # service of its own), so it is set here rather than in .haf_stats_dind_test.
     # Same tag docker-build pushes and sync consumes.
-    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${IMAGE_TAG}"
   script:
   - |
     cd "${CI_PROJECT_DIR}/docker" || exit 1
@@ -1667,7 +1679,7 @@ install-test:
   - docker:24-dind
   variables:
     DOCKER_TLS_CERTDIR: "/certs"
-    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}"
+    HAF_STATS_IMAGE: "${CI_REGISTRY_IMAGE}:${IMAGE_TAG}"
     # The branch this MR will merge into. Declared here so it can actually be overridden
     # -- reading it only from the environment made the "a branch targeting something else
     # must say so" instruction unreachable, since nothing in the repo sets it and a
