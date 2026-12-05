@@ -28,6 +28,8 @@
 --                exact_rc's part k, each before the ops parts of the chains after it, so the ops
 --                stage is not complete until the first chain's index step.
 --
+-- Then a range left half-staged by an image loading in four parts (STALE LAYOUT below, #195).
+--
 -- One transaction, rolled back.
 \set ON_ERROR_STOP on
 
@@ -462,6 +464,111 @@ BEGIN
     RAISE NOTICE 'chained: authored_ops, exact_rc and custom_json_ops staged in % chains, each before the next chain''s ops part, hold prepare_batch_*''s rows', _parts;
 END;
 $readers$;
+
+-- STALE LAYOUT (#195): blocks 6630-6644 left half-staged by an image loading the parted stages in
+-- four parts, then staged by this one. The four-part slot's markers and rows are simulated from a
+-- clean staging of the range: its slot marker recording four parts; ops parts 0-3, the whole
+-- batch's ops, unindexed; authored_ops' parts 0-1 and exact_rc's part 0, each with its rows of its
+-- quarter only. Its ops parts 0-3 cover other blocks than this image's, so no step reuses them: an
+-- ops part run before the slot step finds no slot of the range, and the slot step claims the slot
+-- again. The range's every stage, staged then, must hold the clean staging's rows, as multisets;
+-- reusing the stale ops parts would load the batch's upper half twice.
+
+-- Every step of shared_batch_stage_levels() for _first.._last, in level order.
+CREATE FUNCTION pg_temp.ci_stage_levels(_first INT, _last INT)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+    _step TEXT;
+BEGIN
+    DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops, pg_temp.haf_stats_batch_authored_ops,
+        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops;
+    FOR _step IN
+        SELECT s.step
+        FROM jsonb_array_elements(haf_stats_app.shared_batch_stage_levels()) WITH ORDINALITY AS l (level, n)
+        CROSS JOIN LATERAL jsonb_array_elements_text(l.level) WITH ORDINALITY AS s (step, i)
+        ORDER BY l.n, s.i
+    LOOP
+        PERFORM haf_stats_app.stage_shared_batch(_step, _first, _last);
+    END LOOP;
+END;
+$fn$;
+
+-- A line per stage table of _slot: its rows and their digest.
+CREATE FUNCTION pg_temp.ci_slot_rows(_slot SMALLINT)
+RETURNS TEXT
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+    _stage TEXT;
+    _line TEXT;
+    _all TEXT := '';
+BEGIN
+    FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
+        EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(t::TEXT) AS h FROM haf_stats_app.%I AS t) AS r',
+                       _stage, format('shared_batch_%s_%s', _stage, _slot)) INTO _line;
+        _all := _all || _line || E'\n';
+    END LOOP;
+    RETURN _all;
+END;
+$fn$;
+
+DO $stale$
+DECLARE
+    _parts INT := haf_stats_app.shared_batch_ops_parts();
+    _old INT := 4;
+    _slot SMALLINT;
+    _clean TEXT;
+    _staged TEXT;
+BEGIN
+    IF _parts = _old THEN
+        RAISE EXCEPTION 'FAIL: stale layout: the simulated old part count % is shared_batch_ops_parts()''s', _old;
+    END IF;
+    DELETE FROM haf_stats_app.shared_batch_marker;
+    PERFORM pg_temp.ci_stage_levels(6630, 6644);
+    SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
+    WHERE m.stage = 'slot' AND m.first_block = 6630 AND m.last_block = 6644 AND m.ops_parts = _parts;
+    IF _slot IS NULL OR NOT haf_stats_app.shared_batch_complete(6630, 6644) THEN
+        RAISE EXCEPTION 'FAIL: stale layout: the clean staging of 6630-6644 is not complete in a slot claimed under % parts', _parts;
+    END IF;
+    _clean := pg_temp.ci_slot_rows(_slot);
+
+    -- The four-part image's slot: old part k covers 6630 + 15 * k / 4 .. 6630 + 15 * (k + 1) / 4 - 1,
+    -- so authored_ops' parts 0-1 blocks 6630-6636 and exact_rc's part 0 blocks 6630-6632.
+    DELETE FROM haf_stats_app.shared_batch_marker AS m
+    WHERE m.stage <> 'slot'
+      AND m.stage <> ALL(ARRAY['ops_0', 'ops_1', 'ops_2', 'ops_3', 'authored_ops_0', 'authored_ops_1', 'exact_rc_0']);
+    UPDATE haf_stats_app.shared_batch_marker SET ops_parts = _old WHERE stage = 'slot';
+    EXECUTE format('DROP INDEX haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx');
+    EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_authored_ops_' || _slot, hafd.operation_id(6637, 0));
+    EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_exact_rc_' || _slot, hafd.operation_id(6633, 0));
+    EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_custom_json_ops_' || _slot, hafd.operation_id(6633, 0));
+
+    BEGIN
+        PERFORM haf_stats_app.stage_shared_batch('ops_' || (_parts - 1), 6630, 6644);
+        RAISE EXCEPTION 'FAIL: stale layout: ops part % staged into a slot claimed under % parts', _parts - 1, _old;
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> format('haf_stats: blocks 6630..6644 have no shared slot for the ops_%s staging step', _parts - 1) THEN
+            RAISE;
+        END IF;
+    END;
+
+    PERFORM pg_temp.ci_stage_levels(6630, 6644);
+    IF NOT EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
+                   WHERE m.slot = _slot AND m.stage = 'slot' AND m.first_block = 6630 AND m.last_block = 6644
+                     AND m.ops_parts = _parts)
+       OR NOT haf_stats_app.shared_batch_complete(6630, 6644) THEN
+        RAISE EXCEPTION 'FAIL: stale layout: 6630-6644 is not staged complete in its slot claimed again under % parts', _parts;
+    END IF;
+    _staged := pg_temp.ci_slot_rows(_slot);
+    IF _staged <> _clean THEN
+        RAISE EXCEPTION 'FAIL: stale layout: staged over a %-part staging, 6630-6644''s stages differ from a clean staging''s:%',
+            _old, E'\n' || _staged || 'clean:' || E'\n' || _clean;
+    END IF;
+    RAISE NOTICE 'stale layout: 6630-6644 staged in % parts over a half-staged %-part slot holds a clean staging''s rows', _parts, _old;
+END;
+$stale$;
 
 -- HAF's shared operation stage (haf#561, #182, #183). The sections above stage on a HAF without
 -- it, as CI's is: no hive.app_attach_staged_operations, so the ops parts copy from hafd.operations.

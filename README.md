@@ -1031,6 +1031,12 @@ past HAF's irreversible block is not staged ahead, since its blocks are not all 
 yet. The driver's transaction deletes the progress rows and the markers of every range the batch
 moves the HAF context past; the markers of the range staged ahead stay.
 
+A slot is claimed under the number of parts its stages are loaded in, which its slot marker
+records: each part's block sub-range follows from that count. A slot staged by an image with
+another count, as one upgraded in place with a batch staged ahead or half-staged leaves it, is not
+reused: its slot step claims it again and the batch is staged again
+([#195](https://gitlab.syncad.com/hive/haf_stats/-/issues/195)).
+
 A slot's first staging step claims it for the range and empties its four tables with `TRUNCATE`,
 and each load is analyzed, as the session-local staging is. #146 replaced the rows with
 `DELETE`, because `TRUNCATE` gives a table new files every batch, whose commit drops the old
