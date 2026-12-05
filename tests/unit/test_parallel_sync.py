@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -644,8 +645,8 @@ def _dealt(out: str, first: int) -> list[list[str]]:
 
 def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds(capsys: pytest.CaptureFixture[str]) -> None:
     # The first batch has no seconds to go by: the fixed weights, custom_json and users the two
-    # longest, each with a connection of its own until content joins users (and network them,
-    # once financial has joined custom_json). By the first batch's
+    # longest, each with a connection of its own until content joins users (and financial and
+    # network custom_json, which then has less). By the first batch's
     # seconds custom_json alone takes longer than every other group together, so it gets a
     # connection of its own.
     db = FakeDb(group_seconds={"financial": 0.5, "users": 1.25, "content": 0.75, "custom_json": 9.5, "network": 0.25})
@@ -654,7 +655,7 @@ def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds(capsys: pytes
     c.process(driver_conn(db), 10001, 20000)
 
     out = capsys.readouterr().out
-    assert _dealt(out, 1) == [["financial", "custom_json"], ["users", "content", "network"]]
+    assert _dealt(out, 1) == [["financial", "custom_json", "network"], ["users", "content"]]
     assert _dealt(out, 10001) == [["custom_json"], ["financial", "users", "content", "network"]]
 
 
@@ -683,9 +684,9 @@ def _shards_apart(shares: list[list[str]]) -> bool:
                for counts in ([_families(share).count(f) for share in shares] for f in families))
 
 
-# haf_stats_app.processor_groups() at about the groups' seconds past 55M on steem-20, the users
-# shards even now that users_ops counts the batch's operations, and content's 3.75 s split
-# between votes and content (#188).
+# haf_stats_app.processor_groups() before votes and content had shards, at about the groups'
+# seconds past 55M on steem-20, the users shards even now that users_ops counts the batch's
+# operations, and content's 3.75 s split between votes and content (#188).
 PAST_55M_SECONDS: dict[str, float | None] = {
     "financial": 1.75, "users_ops": 0.25, "users_0": 1.25, "users_1": 1.25, "users_2": 1.25, "users_3": 1.25,
     "votes": 2.0, "content": 1.75, "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5,
@@ -728,10 +729,37 @@ def test_shards_are_dealt_apart_before_load(capsys: pytest.CaptureFixture[str]) 
         ["users_1", "custom_json_1"], ["users_2", "custom_json_2"]])
 
 
+# haf_stats_app.processor_groups() with four sharded groups, at about each shard's seconds at 62.7M
+# on steem-20: votes' 3.6 s and content's 4.7 s split four ways.
+PAST_60M_SECONDS: dict[str, float | None] = {
+    "financial": 2.75, "users_ops": 0.25, **{f"users_{i}": 1.5 for i in range(4)},
+    **{f"votes_{i}": 1.0 for i in range(4)}, **{f"content_{i}": 1.25 for i in range(4)},
+    **{f"custom_json_{i}": 1.5 for i in range(4)}, "network": 1.5}
+
+
+def test_four_sharded_groups_are_dealt_apart(capsys: pytest.CaptureFixture[str]) -> None:
+    # Every family's four shards on four connections, by the fixed weights and by the last batch's
+    # seconds; financial, the longest group, beside the one shard that has no other connection left.
+    db = FakeDb(groups=list(PAST_60M_SECONDS), group_seconds=PAST_60M_SECONDS)
+    c = coordinator(db, parallelism=7)
+    c.process(driver_conn(db), 1, 10000)
+    c.process(driver_conn(db), 10001, 20000)
+
+    out = capsys.readouterr().out
+    for first in (1, 10001):
+        shares = _dealt(out, first)
+        assert sorted(g for share in shares for g in share) == sorted(PAST_60M_SECONDS)
+        assert len(shares) == 7
+        assert all(max(Counter(_families(share)).values(), default=0) == 1 for share in shares), shares
+    second = _dealt(out, 10001)
+    assert ["financial", "content_3"] in second
+    assert max(sum(PAST_60M_SECONDS[g] or 0.0 for g in share) for share in second) == 4.0
+
+
 @pytest.mark.parametrize("parallelism", range(1, 13))
-def test_shards_outnumbering_the_connections_are_spread_evenly(parallelism: int) -> None:
+@pytest.mark.parametrize("groups", [list(PAST_55M_SECONDS), list(PAST_60M_SECONDS)])
+def test_shards_outnumbering_the_connections_are_spread_evenly(parallelism: int, groups: list[str]) -> None:
     rng = random.Random(parallelism)
-    groups = list(PAST_55M_SECONDS)
     for _ in range(20):
         seconds = {g: rng.uniform(0.0, 5.0) for g in groups}
         shares = parallel._deal(groups, min(parallelism, len(groups)), seconds)

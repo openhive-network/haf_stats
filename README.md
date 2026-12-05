@@ -892,11 +892,11 @@ stops instead of proceeding ([#75](https://gitlab.syncad.com/hive/haf_stats/-/is
 connections the massive sync spreads each batch over. With `1` every batch runs in one
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
-batch's processors run in thirteen groups (`haf_stats_app.processor_groups()`, described in
+batch's processors run in nineteen groups (`haf_stats_app.processor_groups()`, described in
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
-logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than thirteen
-adds nothing, because there are thirteen groups. Staging the next batch takes up to eight more
+logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than nineteen
+adds nothing, because there are nineteen groups. Staging the next batch takes up to eight more
 connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
@@ -923,6 +923,36 @@ shards and `users_3` last, so its refreshes read every shard's rows and the oper
 Redefining `users_shards()` as `{users}` makes the group one again, as it was; the CI sync
 compares the two (`tests/ci_parallel_sync_equality.sh`).
 
+Eight more are shards of the votes and content groups
+([#194](https://gitlab.syncad.com/hive/haf_stats/-/issues/194)), `votes_0` to `votes_3`
+(`haf_stats_app.votes_shards()`) and `content_0` to `content_3` (`content_shards()`). At 62.7M on
+steem-20 they were the two longest groups, content 4.1-5.5 s and votes up to 4.4 s a batch, and set
+the floor of the groups phase. A votes shard applies the votes of the accounts whose name hashes to
+*i* modulo 4: votes cast to its voters' `account_vote_daily` rows and `network_voter_daily`, votes
+received to its authors' `account_vote_daily` rows and their posts' `post_engagement_votes`. By the
+name rather than the id because a vote names its accounts, and filtering by id would look every
+name of the batch up in every shard. A content shard classifies the comment ops of the authors whose
+id is *i* modulo 4: a comment's create-or-edit decision reads and writes only its own
+`comment_registry` row, so it is its author's shard's alone, and the shard writes its authors'
+`comment_registry`, `network_author_daily`, posts and comments in `account_content_daily`, new posts
+in `post_engagement` and `author_cohort_members`. `content_0` also applies `community_registry`.
+
+What a shard derives for rows it does not own -- a reply's credit to its parent's author
+(`replies_received`, `post_engagement.reply_count`), the communities, which a reply inherits from a
+parent another shard may create in the same batch, the per-day counters (`network_content_daily`,
+`network_vote_daily`) and touched days, and the rollup refreshes -- it adds to contribution tables
+keyed by its shard number (`haf_stats_app.content_shard_*`, `vote_shard_*`). Each group's rollup
+(`process_content_rollup` with `process_content_cohorts_rollup`, and `process_content_votes_rollup`)
+applies them once every shard has applied the batch. In the parallel path the rollup runs in the
+transaction of whichever shard commits last: each shard asks, under a lock held to its commit,
+whether every other shard's progress row covers the batch. So the rollup runs beside the other
+groups rather than after them, and a failure in it rolls that shard back with it. The
+single-session path runs each rollup after its group's shards, the votes rollup before the content
+one. A contribution row commits with its shard's progress row, so a batch delivered again after a
+failure keeps what the committed shards contributed. Redefining `votes_shards()` as `{votes}` and
+`content_shards()` as `{content}` makes them one group each again, which the CI sync compares with
+the four shards.
+
 Each batch's groups are dealt by the seconds each group took in the last batch that reported them
 (`group_seconds`, below), longest first. The first batch goes by fixed weights per group (about
 the past-55M times below, a group's split evenly among its shards), not by call order, which put
@@ -930,18 +960,16 @@ financial, content and network on one connection. Two shards of one group never 
 connection while another connection has none of that group. With more shards than connections
 the extra ones spread one per connection. Among the connections that allows, a group goes to the
 one whose groups add up to the least time so far. So a batch's groups take about the longest
-group, or the thirteen groups' total divided by the parallelism, whichever is more. The exception
+group, or the nineteen groups' total divided by the parallelism, whichever is more. The exception
 is a parallelism equal to the shard count, where every connection must hold one shard of each
-sharded group. With the past-55M times (financial 1.7 s, network and each custom_json shard
-1.6 s, the users group's 5 s in four shards, and content's 3.7 s split as below into votes about
-2 s and content about 1.8 s) that total is about 18 s. At a parallelism of 4 a connection runs a
-custom_json and a users shard beside votes or content, about 4.75 s. A parallelism of 5 brings
-the groups near 4.5 s, 6 near 3.25 s, 7 near 3 s, and 8 or more below 3 s (about 2.75 s: votes,
-financial and content each on a connection of its own, a users and a custom_json shard together
-on four). The phases line logs each connection's groups (`connections`).
+sharded group. At 62.7M on steem-20 the groups added up to about 27 s a batch, with content at
+4.1-5.5 s and votes up to 4.4 s as one group each; split four ways they are about 1.2 s and 0.9 s a
+shard, and the longest group is financial's 2.1-3.4 s. At a parallelism of 7 the groups then take
+about the total over 7, near 4 s, where content alone took 4.1-5.5 s before. The phases line logs
+each connection's groups (`connections`).
 
 The vote side of the content processor is a group of its own, `votes`
-([#188](https://gitlab.syncad.com/hive/haf_stats/-/issues/188)): `process_content_votes` writes the
+([#188](https://gitlab.syncad.com/hive/haf_stats/-/issues/188), sharded since, as above): `process_content_votes` writes the
 vote counts into tables only it writes, `account_vote_daily` (votes cast and received, per account
 and day), `post_engagement_votes` (each root post's vote count) and
 `engagement_vote_touched_days`, beside `network_vote_daily` and `network_voter_daily`. The
@@ -964,10 +992,6 @@ An install over a database synced before this moves the vote counts once: every 
 that held only votes, and drops the three columns, all in one transaction. On a fully synced
 node that copies and deletes most of `account_content_daily`'s rows (most account-days hold only
 votes), so expect the install to take minutes there.
-
-The comment side is still one group. Its comment scan decides create or edit from each comment's
-`comment_registry` row, and a reply's community from its parent's row, so a shard would read rows
-another shard writes in the same batch.
 
 From about block 57M, where most operations are custom_json, the
 custom_json group was the slowest: on steem-20 at 60M its batch took 14.5 s, against 12.7 s of

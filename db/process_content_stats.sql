@@ -411,6 +411,104 @@ CREATE TABLE IF NOT EXISTS haf_stats_backend.network_vote_period_counts (
 GRANT SELECT ON haf_stats_backend.network_vote_period_counts TO haf_stats_user;
 
 -- ---------------------------------------------------------------------------
+-- Shard contributions
+--
+-- The votes and content processor groups are split into account shards (votes_shards(),
+-- content_shards(), db/process_block_range.sql), which run at once on connections of their own,
+-- each writing only its accounts' rows. What a shard derives for a row it does not own -- keyed
+-- by a day, by another account (a reply's parent author), by a community, or by a post's author
+-- other than the comment's -- it adds here under its shard number instead, and the group's rollup
+-- (process_content_votes_rollup, process_content_rollup) applies it once every shard has applied
+-- the batch, and empties the tables. Two shards upserting one row would wait on each other's row
+-- lock until commit, or deadlock; a row keyed by its shard is one shard's alone. Regular logged
+-- tables: a shard's rows commit with its progress row, and wait, through a failed or crashed
+-- delivery of the batch, for the shards still to apply it. Called with no shard (_shard NULL), as
+-- the rebuild path and the tests call them, the processors add their rows as shard 0 and apply
+-- them themselves.
+-- ---------------------------------------------------------------------------
+
+-- network_vote_daily's counts of the votes of the shard's voters, per day.
+CREATE TABLE IF NOT EXISTS haf_stats_app.vote_shard_days (
+    shard SMALLINT NOT NULL,
+    day DATE NOT NULL,
+    upvotes INT NOT NULL,
+    downvotes INT NOT NULL,
+    unvotes INT NOT NULL,
+    self_votes INT NOT NULL,
+    PRIMARY KEY (shard, day)
+);
+
+-- engagement_vote_touched_days' days of the shard's authors' posts whose vote count changed.
+CREATE TABLE IF NOT EXISTS haf_stats_app.vote_shard_touched_days (
+    shard SMALLINT NOT NULL,
+    day DATE NOT NULL,
+    PRIMARY KEY (shard, day)
+);
+
+-- network_content_daily's counts of the shard's authors' comment ops, per day, and whether the
+-- shard inserted a post into post_engagement on that day (its creation-day, for
+-- engagement_touched_days).
+CREATE TABLE IF NOT EXISTS haf_stats_app.content_shard_days (
+    shard SMALLINT NOT NULL,
+    day DATE NOT NULL,
+    posts INT NOT NULL,
+    comments INT NOT NULL,
+    edits INT NOT NULL,
+    new_posts BOOLEAN NOT NULL,
+    PRIMARY KEY (shard, day)
+);
+
+-- The replies the shard's authors created, per parent comment and day: the parent author's
+-- replies_received, and the parent post's post_engagement.reply_count.
+CREATE TABLE IF NOT EXISTS haf_stats_app.content_shard_replies (
+    shard SMALLINT NOT NULL,
+    parent_author_id INT NOT NULL,
+    parent_permlink TEXT NOT NULL,
+    day DATE NOT NULL,
+    replies INT NOT NULL,
+    PRIMARY KEY (shard, parent_author_id, parent_permlink, day)
+);
+
+-- The rows of haf_stats_community_batch_stage (prepare_community_batch_stage) for the shard's
+-- creations, but own_community, which the rollup derives from community_registry and block_num:
+-- a reply's community is its parent's, which another shard may create in the same batch.
+CREATE TABLE IF NOT EXISTS haf_stats_app.content_shard_creations (
+    id BIGINT PRIMARY KEY,
+    author_id INT NOT NULL,
+    permlink TEXT NOT NULL,
+    parent_author_id INT,
+    parent_permlink TEXT,
+    is_root BOOLEAN NOT NULL,
+    day DATE NOT NULL,
+    block_num INT NOT NULL
+);
+
+-- The rows of haf_stats_community_batch_removed: the communities of the comments the shard
+-- deleted from comment_registry, which a reply of another shard made before the deletion inherits.
+CREATE TABLE IF NOT EXISTS haf_stats_app.content_shard_removed (
+    author_id INT NOT NULL,
+    permlink TEXT NOT NULL,
+    community TEXT,
+    PRIMARY KEY (author_id, permlink)
+);
+
+-- The votes shard, of _shards, of the account named _name. hashtext of the name, as a vote op
+-- names its accounts (votes_shards(), db/process_block_range.sql). A vote that names no voter
+-- still counts in the daily counters, as the unsharded statement counts it: in shard 0.
+DROP FUNCTION IF EXISTS haf_stats_app.vote_shard_of;
+CREATE OR REPLACE FUNCTION haf_stats_app.vote_shard_of(
+    _name TEXT,
+    _shards INT
+)
+RETURNS INT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT COALESCE((hashtext(_name) & 2147483647) % _shards, 0);
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Content source: where the comment create-vs-edit classification comes from
 --
 --   'internal'  replays the chain's own decision through comment_registry (above).
@@ -1586,7 +1684,7 @@ $$;
 -- voted on (a vote with a non-zero weight, as post_engagement counts them). A key's day is that of
 -- its first root creation in hive_posts; a key that never was a root post stages nothing. Reads
 -- the batch's stages (haf_stats_batch_creations, haf_stats_batch_ops), so it runs inside
--- process_content_stats_range, after they are filled.
+-- process_content_rollup, after it fills them.
 DROP FUNCTION IF EXISTS haf_stats_app.stage_engagement_days_from_hivemind;
 CREATE OR REPLACE FUNCTION haf_stats_app.stage_engagement_days_from_hivemind()
 RETURNS VOID
@@ -1691,13 +1789,18 @@ $$;
 --    db/process_block_range.sql), each read ONCE into a MATERIALIZED CTE that fans out to
 --    every consumer (PG would otherwise inline the CTE and re-read per consumer). In
 --    process_content_stats the comment ops feed the comment_registry state, the
---    network_content_daily counters, the network_author_daily author set,
---    account_content_daily (the author's posts/comments AND the parent author's
---    replies_received) and post_engagement (new root posts and their reply counts: one
---    INSERT plus one UPDATE). delete_comment/ineffective_delete ops are read too, but their
---    volume is negligible. In process_content_votes the vote ops feed account_vote_daily
---    (votes_cast/received), the network_vote_daily counters, the network_voter_daily voter
---    set and post_engagement_votes (per-post vote counts).
+--    network_author_daily author set, account_content_daily (the author's posts/comments),
+--    post_engagement (new root posts) and the shard contributions: the network_content_daily
+--    counters, the parent author's replies_received and the posts' reply counts, which
+--    process_content_rollup applies. delete_comment/ineffective_delete ops are read too, but
+--    their volume is negligible. In process_content_votes the vote ops feed account_vote_daily
+--    (votes_cast/received), the network_voter_daily voter set, post_engagement_votes
+--    (per-post vote counts) and the network_vote_daily counters' contributions.
+--
+--  * Shards. Each processor's group is split into account shards that run at once
+--    (db/process_block_range.sql, "Processor groups"; "Shard contributions" above): a shard
+--    writes only its accounts' rows, and leaves what another account or a day keys to its
+--    group's rollup, which runs once every shard has applied the batch.
 --
 --  * Why two. Past block 55M the vote ops are most of the work, and the two run at once in
 --    the parallel sync (db/process_block_range.sql, "Processor groups"). Nothing the votes
@@ -1772,12 +1875,18 @@ $$;
 
 -- The batch's comment ops, and with _votes (the default, as a direct call makes it) first its
 -- vote ops (process_content_votes), so that a call applies the whole batch as the one statement
--- did. The content processor group passes FALSE: the votes group applies them.
+-- did. The content processor group's shards pass FALSE: the votes group applies them.
+--
+-- _shard, when given, is a shard of the content processor group (content_shards(),
+-- db/process_block_range.sql): only the comment ops of the authors whose id is _shard modulo the
+-- number of shards, their contributions left for process_content_rollup. NULL is the whole batch,
+-- the rollup included.
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_stats;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats(
     _first_block INT,
     _last_block INT,
-    _votes BOOLEAN DEFAULT TRUE
+    _votes BOOLEAN DEFAULT TRUE,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -1808,9 +1917,13 @@ END IF;
 -- waiting on each other for good, with every hive_posts reader queued behind hivemind.
 IF haf_stats_app.content_source() = 'hivemind' THEN
     PERFORM haf_stats_app.wait_for_hivemind(_last_block);
-    PERFORM haf_stats_app.process_content_stats_range(_first_block, _last_block, TRUE);
+    PERFORM haf_stats_app.process_content_stats_range(_first_block, _last_block, TRUE, _shard);
 ELSE
-    PERFORM haf_stats_app.process_content_stats_range(_first_block, _last_block, FALSE);
+    PERFORM haf_stats_app.process_content_stats_range(_first_block, _last_block, FALSE, _shard);
+END IF;
+
+IF _shard IS NULL THEN
+    PERFORM haf_stats_app.process_content_rollup(_first_block, _last_block);
 END IF;
 
 END;
@@ -1850,38 +1963,40 @@ BEGIN
 END;
 $$;
 
--- One range of process_content_stats, from the given source (see "Content source" above).
+-- One range of process_content_stats, from the given source (see "Content source" above), for the
+-- authors of _shard (every author when NULL): each table written once, but what another shard's
+-- accounts or a day key, which goes to the shard contributions for process_content_rollup.
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_stats_range;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats_range(
     _first_block INT,
     _last_block INT,
-    _hivemind BOOLEAN
+    _hivemind BOOLEAN,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
 SET jit = OFF
 AS $$
 DECLARE
-    _first_day DATE;
-    _last_day DATE;
-    _timed BOOLEAN;
-    _t TIMESTAMPTZ;
+    _shards CONSTANT INT := cardinality(haf_stats_app.content_shards());
+    _contributor CONSTANT SMALLINT := COALESCE(_shard, 0);
 BEGIN
 
-PERFORM haf_stats_app.prepare_community_batch_stage();
--- The vote ops only for stage_engagement_days_from_hivemind, on the hivemind source.
-PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[0, 1, 17, 73]);
+PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[1, 17, 73]);
 PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, _hivemind);
 
 -- Comment ops: ONE statement over the batch's staged ops, each table written once.
 --   comment_registry      — live-comment set, the create-vs-edit decision state
---   network_content_daily — daily created posts/comments + edits counters
 --   network_author_daily  — distinct (day, author) set for exact unique authors
---   account_content_daily — author's posts/comments + parent's replies_received
---   post_engagement       — per-post reply counts (insert new root posts seeded with this
---                           batch's replies + update the posts that already existed); the
---                           internal source only, as hivemind holds them on the other
---   community stage       — this batch's created comments, for resolve_community_batch()
+--   account_content_daily — author's posts/comments
+--   post_engagement       — new root posts; the internal source only, as hivemind holds them on
+--                           the other
+--   contributions         — per-day counts and new posts' days (content_shard_days), the replies
+--                           per parent (content_shard_replies), the created comments and the
+--                           communities of the deleted ones (content_shard_creations,
+--                           content_shard_removed) for resolve_community_batch()
+-- A comment's create-or-edit decision reads only its own comment_registry row and its own ops, so
+-- a shard decides its authors' comments as the whole batch would.
 WITH comment_ops AS MATERIALIZED (
     SELECT
         ov.op_id                            AS id,
@@ -1906,6 +2021,17 @@ delete_events AS (
     FROM haf_stats_batch_ops ov
     WHERE ov.op_type_id IN (17, 73)
 ),
+-- One accounts resolution per author, not per op or comment: the authors this call applies.
+authors AS MATERIALIZED (
+    SELECT k.author, a.id AS author_id
+    FROM (
+        SELECT author FROM comment_ops
+        UNION
+        SELECT author FROM delete_events
+    ) k
+    JOIN hafd.accounts a ON a.name = k.author
+    WHERE _shard IS NULL OR a.id % _shards = _shard
+),
 effective_deletes AS (
     SELECT author, permlink, id
     FROM (
@@ -1916,6 +2042,7 @@ effective_deletes AS (
             is_vop,
             LEAD(is_vop) OVER (PARTITION BY author, permlink ORDER BY id) AS next_is_vop
         FROM delete_events
+        WHERE author IN (SELECT au.author FROM authors au)
     ) d
     WHERE NOT is_vop AND next_is_vop IS DISTINCT FROM TRUE
 ),
@@ -1938,23 +2065,24 @@ seq AS (
     FROM (
         SELECT id, author, permlink, parent_author, parent_permlink, day, block_num, TRUE AS is_comment
         FROM comment_ops
+        WHERE author IN (SELECT au.author FROM authors au)
         UNION ALL
         SELECT id, author, permlink, NULL, NULL, NULL, NULL, FALSE
         FROM effective_deletes
     ) e
     WINDOW w AS (PARTITION BY author, permlink ORDER BY id)
 ),
--- One accounts resolution + registry probe per distinct comment, not per op.
+-- One registry probe per distinct comment, not per op.
 comment_keys AS (
     SELECT
         k.author,
         k.permlink,
-        a.id AS author_id,
+        au.author_id,
         r.author_id IS NOT NULL AS pre_exists
     FROM (SELECT DISTINCT author, permlink FROM seq) k
-    JOIN hafd.accounts a ON a.name = k.author
+    JOIN authors au ON au.author = k.author
     LEFT JOIN haf_stats_backend.comment_registry r
-        ON r.author_id = a.id AND r.permlink = k.permlink
+        ON r.author_id = au.author_id AND r.permlink = k.permlink
 ),
 classified AS (
     SELECT
@@ -1974,24 +2102,26 @@ classified AS (
     WHERE NOT _hivemind
     UNION ALL
     -- The hivemind source: its creations, already classified, with their community. Only
-    -- creations are rows here (edits are counted by network_counts from the comment ops), and
+    -- creations are rows here (edits are counted by shard_days from the comment ops), and
     -- is_last is FALSE so no comment_registry state is written.
     SELECT c.id, c.parent_author, c.parent_permlink, c.day, c.block_num, TRUE, FALSE,
            c.author_id, c.permlink, TRUE, c.community
     FROM haf_stats_batch_creations c
     WHERE _hivemind
+      AND (_shard IS NULL OR c.author_id % _shards = _shard)
 ),
 -- Stage this batch's comment CREATIONS for resolve_community_batch() (issue #47) — one
 -- row per creation event, keyed by op id. Any coarser grain merges creations that belong
 -- in different buckets (root vs reply, community vs personal blog) and silently breaks
 -- the endpoint's sum-to-get_account_content_stats invariant; see the header on
--- prepare_community_batch_stage.
+-- prepare_community_batch_stage. A root post's own community is the rollup's to decide
+-- (process_content_rollup), against community_registry once the batch's is in it.
 -- The block_num floor makes the whole community feature free for pre-2019 ranges: no
 -- community can exist before hivemind's start block, so nothing is staged at all.
 community_stage AS (
-    INSERT INTO haf_stats_community_batch_stage
+    INSERT INTO haf_stats_app.content_shard_creations
         (id, author_id, permlink, parent_author_id, parent_permlink,
-         is_root, day, own_community)
+         is_root, day, block_num)
     SELECT
         c.id,
         c.author_id,
@@ -2000,19 +2130,7 @@ community_stage AS (
         c.parent_permlink,
         c.parent_author = '',
         c.day,
-        -- A root post's category is its community only if that community was already
-        -- registered at this block: a category can look like a community name years
-        -- before (or without) the account ever existing.
-        CASE
-            WHEN c.parent_author = ''
-             AND EXISTS (
-                 SELECT 1
-                 FROM haf_stats_backend.community_registry cr
-                 WHERE cr.community = c.parent_permlink
-                   AND cr.created_block <= c.block_num
-             )
-                THEN c.parent_permlink
-        END
+        c.block_num
     FROM classified c
     LEFT JOIN hafd.accounts pa ON pa.name = c.parent_author
     WHERE c.is_create
@@ -2058,41 +2176,10 @@ registry_remove AS (
 -- earlier in this same batch still inherits from the parent that is being removed here,
 -- but the registry row it would have read is gone by the time the resolver runs.
 stage_removed_communities AS (
-    INSERT INTO haf_stats_community_batch_removed (author_id, permlink, community)
+    INSERT INTO haf_stats_app.content_shard_removed (author_id, permlink, community)
     SELECT author_id, permlink, community
     FROM registry_remove
     ON CONFLICT (author_id, permlink) DO NOTHING
-),
-network_counts AS (
-    INSERT INTO haf_stats_backend.network_content_daily AS ncd (day, posts, comments, edits)
-    SELECT day, SUM(posts), SUM(comments), SUM(edits)
-    FROM (
-        SELECT
-            day,
-            COUNT(*) FILTER (WHERE is_create AND parent_author = '')  AS posts,
-            COUNT(*) FILTER (WHERE is_create AND parent_author <> '') AS comments,
-            COUNT(*) FILTER (WHERE NOT is_create)                     AS edits
-        FROM classified
-        WHERE is_comment
-        GROUP BY day
-        UNION ALL
-        -- The hivemind source's classified rows are creations only: every other comment op
-        -- of the day is an edit.
-        SELECT day, 0, 0, COUNT(*)
-        FROM comment_ops
-        WHERE _hivemind
-        GROUP BY day
-        UNION ALL
-        SELECT day, 0, 0, -COUNT(*)
-        FROM classified
-        WHERE _hivemind
-        GROUP BY day
-    ) per_day
-    GROUP BY day
-    ON CONFLICT (day) DO UPDATE SET
-        posts    = ncd.posts    + EXCLUDED.posts,
-        comments = ncd.comments + EXCLUDED.comments,
-        edits    = ncd.edits    + EXCLUDED.edits
 ),
 network_authors AS (
     INSERT INTO haf_stats_backend.network_author_daily (day, author_id)
@@ -2101,68 +2188,17 @@ network_authors AS (
     WHERE is_create
     ON CONFLICT (day, author_id) DO NOTHING
 ),
-contrib AS (
-    -- created content, already keyed by author id via comment_keys
-    SELECT
-        author_id AS account_id,
-        day,
-        COUNT(*) FILTER (WHERE parent_author = '')  AS posts,
-        COUNT(*) FILTER (WHERE parent_author <> '') AS comments,
-        0::BIGINT                                   AS replies_received
-    FROM classified
-    WHERE is_create
-    GROUP BY author_id, day
-    UNION ALL
-    -- replies received, credited to the parent author of each created reply
-    SELECT
-        a.id,
-        r.day,
-        0, 0,
-        r.replies
-    FROM (
-        SELECT parent_author, day, COUNT(*) AS replies
-        FROM classified
-        WHERE is_create AND parent_author <> ''
-        GROUP BY parent_author, day
-    ) r
-    JOIN hafd.accounts a ON a.name = r.parent_author
-),
--- post_engagement: this batch's direct replies, pre-aggregated to one row per
--- parent post (resolve parent author_id once per pair, not per reply op).
--- parent_permlink rides through seq -> classified, so this counts straight off
--- classified — one row per created reply. The earlier version re-joined classified
--- to comment_ops on (author, permlink), which (a) referenced classified.author,
--- a column it does not project, and (b) fanned a reply created and edited in the
--- same batch into N rows, overcounting. Replies-to-replies fall out for free:
--- only root posts (parent_author = '') ever enter post_engagement, so a comment
--- parent matches nothing in insert_posts/update_engagement below.
-batch_replies AS (
-    SELECT a.id AS author_id, agg.parent_permlink AS permlink, agg.cnt
-    FROM (
-        SELECT parent_author, parent_permlink, COUNT(*) AS cnt
-        FROM classified
-        WHERE is_create AND parent_author <> '' AND NOT _hivemind
-        GROUP BY parent_author, parent_permlink
-    ) agg
-    JOIN hafd.accounts a ON a.name = agg.parent_author
-),
--- Insert new root posts, seeding reply_count with the replies that arrived in THIS batch
--- (LEFT JOIN batch_replies). Seeding here — rather than leaving it to update_engagement —
--- is what makes a post and its early replies land correctly when they share one (large,
--- backfill) batch: data-modifying CTEs all see the pre-statement
--- snapshot, so update_engagement below cannot see the rows insert_posts just added. ON CONFLICT
--- DO NOTHING: is_create also fires on re-creation after a delete, but the PK row already
--- exists, so the seed is dropped and update_engagement (which DOES see that pre-existing row)
--- adds the batch's counts — counted once. A post created, deleted and created again within
--- the batch has two creations here; DISTINCT ON keeps the first, so its post_day is the day it
--- was first created, as it is when the re-creation lands in a later batch.
+-- Insert new root posts with no replies: process_content_rollup adds the batch's replies to
+-- every post, these included, once every shard has applied the batch. ON CONFLICT DO NOTHING:
+-- is_create also fires on re-creation after a delete, but the PK row already exists, so the post
+-- keeps its original day and PK row. A post created, deleted and created again within the batch
+-- has two creations here; DISTINCT ON keeps the first, so its post_day is the day it was first
+-- created, as it is when the re-creation lands in a later batch.
 insert_posts AS (
     INSERT INTO haf_stats_backend.post_engagement (author_id, permlink, post_day, reply_count)
     SELECT DISTINCT ON (c.author_id, c.permlink)
-        c.author_id, c.permlink, c.day, COALESCE(br.cnt, 0)
+        c.author_id, c.permlink, c.day, 0
     FROM classified c
-    LEFT JOIN batch_replies br
-        ON br.author_id = c.author_id AND br.permlink = c.permlink
     WHERE c.is_create AND c.parent_author = ''
       AND NOT _hivemind
     ORDER BY c.author_id, c.permlink, c.id
@@ -2171,68 +2207,215 @@ insert_posts AS (
     -- i.e. this batch's new posts, so their creation-day gets total_posts refreshed.
     RETURNING post_day
 ),
--- Add this batch's replies to posts that existed before the statement. Posts just inserted by
--- insert_posts are invisible here (same snapshot), so they match no row and are not
--- double-counted — their counts were already seeded above.
-update_engagement AS (
-    UPDATE haf_stats_backend.post_engagement pe
-    SET reply_count = pe.reply_count + br.cnt
-    FROM batch_replies br
-    WHERE pe.author_id = br.author_id
-      AND pe.permlink  = br.permlink
-      AND NOT _hivemind
-    -- The post's creation-day may be old; record it so its engagement period is re-rolled
-    -- by the boundary hook (the forward block-window refresh would never revisit it).
-    RETURNING pe.post_day
+-- network_content_daily's counts and the new posts' creation-days, one row per day.
+shard_days AS (
+    INSERT INTO haf_stats_app.content_shard_days AS d (shard, day, posts, comments, edits, new_posts)
+    SELECT _contributor, day, SUM(posts), SUM(comments), SUM(edits), bool_or(new_posts)
+    FROM (
+        SELECT
+            day,
+            COUNT(*) FILTER (WHERE is_create AND parent_author = '')  AS posts,
+            COUNT(*) FILTER (WHERE is_create AND parent_author <> '') AS comments,
+            COUNT(*) FILTER (WHERE NOT is_create)                     AS edits,
+            FALSE                                                     AS new_posts
+        FROM classified
+        WHERE is_comment
+        GROUP BY day
+        UNION ALL
+        -- The hivemind source's classified rows are creations only: every other comment op
+        -- of the day is an edit.
+        SELECT day, 0, 0, COUNT(*), FALSE
+        FROM comment_ops
+        WHERE _hivemind
+          AND author IN (SELECT au.author FROM authors au)
+        GROUP BY day
+        UNION ALL
+        SELECT day, 0, 0, -COUNT(*), FALSE
+        FROM classified
+        WHERE _hivemind
+        GROUP BY day
+        UNION ALL
+        SELECT post_day, 0, 0, 0, TRUE
+        FROM insert_posts
+    ) per_day
+    GROUP BY day
+    ON CONFLICT (shard, day) DO UPDATE SET
+        posts     = d.posts     + EXCLUDED.posts,
+        comments  = d.comments  + EXCLUDED.comments,
+        edits     = d.edits     + EXCLUDED.edits,
+        new_posts = d.new_posts OR EXCLUDED.new_posts
 ),
--- Stage every touched post creation-day (new posts + replied-to posts) for the boundary hook's
--- refresh_engagement_touched(); process_content_votes stages the voted ones. A data-modifying
--- CTE not read by the main statement still runs, so this executes even though
--- account_content_daily below ignores it.
-stage_touched_engagement AS (
-    INSERT INTO haf_stats_backend.engagement_touched_days (day)
-    SELECT post_day FROM insert_posts
-    UNION
-    SELECT post_day FROM update_engagement
-    ON CONFLICT (day) DO NOTHING
+-- The created replies per parent comment and day, the parent resolved to its account once per
+-- pair, not per reply. parent_permlink rides through seq -> classified, so this counts straight
+-- off classified — one row per created reply. Replies-to-replies fall out for free in the
+-- rollup: only root posts (parent_author = '') ever enter post_engagement, so a comment parent
+-- matches no post there.
+shard_replies AS (
+    INSERT INTO haf_stats_app.content_shard_replies AS sr (shard, parent_author_id, parent_permlink, day, replies)
+    SELECT _contributor, a.id, agg.parent_permlink, agg.day, agg.cnt
+    FROM (
+        SELECT parent_author, parent_permlink, day, COUNT(*) AS cnt
+        FROM classified
+        WHERE is_create AND parent_author <> ''
+        GROUP BY parent_author, parent_permlink, day
+    ) agg
+    JOIN hafd.accounts a ON a.name = agg.parent_author
+    ON CONFLICT (shard, parent_author_id, parent_permlink, day) DO UPDATE SET
+        replies = sr.replies + EXCLUDED.replies
 )
--- GROUP BY collapses the content contributions (already keyed by account id) to one row per
+-- GROUP BY collapses the content contributions (already keyed by author id) to one row per
 -- (account_id, day), so ON CONFLICT never hits a row twice.
 INSERT INTO haf_stats_backend.account_content_daily
     (account_id, day, posts, comments, replies_received)
 SELECT
-    c.account_id,
-    c.day,
-    SUM(c.posts)::INT,
-    SUM(c.comments)::INT,
-    SUM(c.replies_received)::INT
-FROM contrib c
-GROUP BY c.account_id, c.day
+    author_id,
+    day,
+    COUNT(*) FILTER (WHERE parent_author = '')::INT,
+    COUNT(*) FILTER (WHERE parent_author <> '')::INT,
+    0
+FROM classified
+WHERE is_create
+GROUP BY author_id, day
 ON CONFLICT (account_id, day) DO UPDATE SET
-    posts            = account_content_daily.posts            + EXCLUDED.posts,
-    comments         = account_content_daily.comments         + EXCLUDED.comments,
-    replies_received = account_content_daily.replies_received + EXCLUDED.replies_received;
+    posts    = account_content_daily.posts    + EXCLUDED.posts,
+    comments = account_content_daily.comments + EXCLUDED.comments;
 
--- Resolve the staged batch's communities and write comment_registry.community +
--- account_community_daily. Must be a SEPARATE statement: the community of a reply whose
--- parent was created just above is only knowable once that INSERT is visible. The hivemind
--- source wrote account_community_daily above (hivemind_communities).
-IF NOT _hivemind THEN
-    PERFORM haf_stats_app.resolve_community_batch();
-END IF;
+END;
+$$;
+
+-- What the content shards left in their contributions (see "Shard contributions" above) for the
+-- batch _first_block.._last_block, once every shard has applied it, and the content rollups'
+-- refreshes: process_content_stats with no shard runs it itself, and the content processor group
+-- once its last shard has applied the batch (run_shard_rollup, db/process_block_range.sql). It
+-- reads community_registry with the batch's communities in it, which the group's first shard, or
+-- a direct caller, applies before.
+DROP FUNCTION IF EXISTS haf_stats_app.process_content_rollup;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_content_rollup(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _hivemind CONSTANT BOOLEAN := haf_stats_app.content_source() = 'hivemind';
+    _first_day DATE;
+    _last_day DATE;
+    _timed BOOLEAN;
+    _t TIMESTAMPTZ;
+BEGIN
+
+-- Resolve the batch's communities and write comment_registry.community +
+-- account_community_daily (resolve_community_batch), from every shard's creations. A root
+-- post's category is its community only if that community was already registered at its
+-- block: a category can look like a community name years before (or without) the account ever
+-- existing. Empty on the hivemind source, which wrote account_community_daily in the shards.
+PERFORM haf_stats_app.prepare_community_batch_stage();
+WITH creations AS (
+    DELETE FROM haf_stats_app.content_shard_creations
+    RETURNING id, author_id, permlink, parent_author_id, parent_permlink, is_root, day, block_num
+)
+INSERT INTO haf_stats_community_batch_stage
+    (id, author_id, permlink, parent_author_id, parent_permlink, is_root, day, own_community)
+SELECT
+    c.id,
+    c.author_id,
+    c.permlink,
+    c.parent_author_id,
+    c.parent_permlink,
+    c.is_root,
+    c.day,
+    CASE
+        WHEN c.is_root
+         AND EXISTS (
+             SELECT 1
+             FROM haf_stats_backend.community_registry cr
+             WHERE cr.community = c.parent_permlink
+               AND cr.created_block <= c.block_num
+         )
+            THEN c.parent_permlink
+    END
+FROM creations c;
+WITH removed AS (
+    DELETE FROM haf_stats_app.content_shard_removed
+    RETURNING author_id, permlink, community
+)
+INSERT INTO haf_stats_community_batch_removed (author_id, permlink, community)
+SELECT author_id, permlink, community FROM removed;
+PERFORM haf_stats_app.resolve_community_batch();
+
+-- The per-day counts, the replies, and the creation-days whose engagement changed:
+--   network_content_daily  — daily created posts/comments + edits counters
+--   account_content_daily  — parent's replies_received
+--   post_engagement        — the batch's replies added to the posts' reply counts, posts the
+--                            shards inserted in this batch included; the internal source only,
+--                            as hivemind holds them on the other
+--   engagement_touched_days — the new posts' and the replied-to posts' creation-days, for the
+--                             boundary hook's refresh_engagement_touched();
+--                             process_content_votes_rollup stages the voted ones
+WITH days AS (
+    DELETE FROM haf_stats_app.content_shard_days
+    RETURNING day, posts, comments, edits, new_posts
+),
+network_counts AS (
+    INSERT INTO haf_stats_backend.network_content_daily AS ncd (day, posts, comments, edits)
+    SELECT day, SUM(posts), SUM(comments), SUM(edits)
+    FROM days
+    GROUP BY day
+    ON CONFLICT (day) DO UPDATE SET
+        posts    = ncd.posts    + EXCLUDED.posts,
+        comments = ncd.comments + EXCLUDED.comments,
+        edits    = ncd.edits    + EXCLUDED.edits
+),
+replies AS (
+    DELETE FROM haf_stats_app.content_shard_replies
+    RETURNING parent_author_id, parent_permlink, day, replies
+),
+received AS (
+    INSERT INTO haf_stats_backend.account_content_daily AS acd
+        (account_id, day, posts, comments, replies_received)
+    SELECT parent_author_id, day, 0, 0, SUM(replies)
+    FROM replies
+    GROUP BY parent_author_id, day
+    ON CONFLICT (account_id, day) DO UPDATE SET
+        replies_received = acd.replies_received + EXCLUDED.replies_received
+),
+-- The post's creation-day may be old; record it so its engagement period is re-rolled by the
+-- boundary hook (the forward block-window refresh would never revisit it).
+update_engagement AS (
+    UPDATE haf_stats_backend.post_engagement pe
+    SET reply_count = pe.reply_count + r.cnt
+    FROM (
+        SELECT parent_author_id, parent_permlink, SUM(replies) AS cnt
+        FROM replies
+        GROUP BY parent_author_id, parent_permlink
+    ) r
+    WHERE pe.author_id = r.parent_author_id
+      AND pe.permlink  = r.parent_permlink
+      AND NOT _hivemind
+    RETURNING pe.post_day
+)
+INSERT INTO haf_stats_backend.engagement_touched_days (day)
+SELECT day FROM days WHERE new_posts
+UNION
+SELECT post_day FROM update_engagement
+ON CONFLICT (day) DO NOTHING;
 
 -- The hivemind source writes no post_engagement, so the creation-days it would have staged come
--- from hivemind instead (see "Rollup refresh" above).
+-- from hivemind instead (see "Rollup refresh" above). The vote ops only for this.
 IF _hivemind THEN
+    PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[0]);
+    PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, TRUE);
     PERFORM haf_stats_app.stage_engagement_days_from_hivemind();
 END IF;
 
 -- Refresh the get_network_content_volume and get_network_engagement rollups on a ~1200-block
--- (~1h) boundary (content_refresh_window), as process_content_votes refreshes the
+-- (~1h) boundary (content_refresh_window), as process_content_votes_rollup refreshes the
 -- get_network_vote_stats one. The content rollup keys on activity day = block day, so its
 -- block-window [_first_day, _last_day] refresh is exact. Engagement is different: its lifetime
 -- counts mutate posts by their (possibly old) creation-day, so it drives off the
--- engagement_touched_days set staged above (and process_content_votes' days) rather than the
+-- engagement_touched_days set staged above (and process_content_votes_rollup's days) rather than the
 -- block window - refresh_engagement_touched() ignores _first_day/_last_day and drains exactly
 -- the touched creation-days. An already-synced node can still run full refreshes with
 -- SELECT haf_stats_app.refresh_network_content_periods(<genesis day>, NULL) (and the
@@ -2252,7 +2435,7 @@ IF _first_day IS NOT NULL THEN
         _timed := current_setting('haf_stats.processor_timings', TRUE) = 'on';
         IF _timed THEN _t := clock_timestamp(); END IF;
         PERFORM haf_stats_app.refresh_network_content_periods(_first_day, _last_day);
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_network_content_periods', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_network_content_periods', _first_block, _last_block, _t, '{}', 'process_content_rollup'); END IF;
 
         -- Engagement drain. Drains every boundary, same as the content refresh above and the
         -- staging set is emptied each time, so a boundary only re-aggregates the creation-days actually
@@ -2267,7 +2450,7 @@ IF _first_day IS NOT NULL THEN
         -- massive sync (--stop-at-block) has to call it itself.)
         IF _timed THEN _t := clock_timestamp(); END IF;
         PERFORM haf_stats_app.refresh_engagement_touched();
-        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_engagement_touched', _first_block, _last_block, _t, '{}', 'process_content_stats'); END IF;
+        IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_engagement_touched', _first_block, _last_block, _t, '{}', 'process_content_rollup'); END IF;
 
         -- The author set's rows the refreshes above were the last to need.
         PERFORM haf_stats_app.prune_content_presence(
@@ -2288,12 +2471,12 @@ $$;
 
 -- The batch's vote ops: ONE statement over its staged vote ops, each table written once.
 --   account_vote_daily     — voter's votes_cast + author's votes_received
---   network_vote_daily     — daily up/down/un/self counters
 --   network_voter_daily    — distinct (day, voter) set for exact unique voters
 --   post_engagement_votes  — per-post vote counts; the internal source only, as hivemind holds
 --                            them on the other
---   engagement_vote_touched_days — the creation-days of the posts whose count changed
--- Then the get_network_vote_stats rollup's refresh on the 1200-block boundary.
+--   contributions          — daily up/down/un/self counters (vote_shard_days) and the
+--                            creation-days of the posts whose count changed
+--                            (vote_shard_touched_days), for process_content_votes_rollup
 --
 -- It reads nothing process_content_stats writes in the same batch, so the two apply a batch in
 -- either order, or at once, and write the same rows. A vote counts toward post_engagement_votes
@@ -2311,11 +2494,18 @@ $$;
 -- db/process_block_range.sql): a vote here on a post created there counts whether or not
 -- process_content_stats has committed that post's row, so the root comment ops are read from
 -- _batch_first on.
+--
+-- _shard, when given, is a shard of the votes processor group (votes_shards(),
+-- db/process_block_range.sql): only the rows of the accounts whose name is in the shard
+-- (vote_shard_of): a vote counts in its voter's shard for votes_cast, network_voter_daily and the
+-- daily counters, and in its author's shard for votes_received and post_engagement_votes. NULL is
+-- the whole batch, process_content_votes_rollup included.
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_votes;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_votes(
     _first_block INT,
     _last_block INT,
-    _batch_first INT DEFAULT NULL
+    _batch_first INT DEFAULT NULL,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -2323,26 +2513,34 @@ SET jit = OFF
 AS $$
 DECLARE
     _hivemind CONSTANT BOOLEAN := haf_stats_app.content_source() = 'hivemind';
-    _first_day DATE;
-    _last_day DATE;
-    _timed BOOLEAN;
-    _t TIMESTAMPTZ;
+    _shards CONSTANT INT := cardinality(haf_stats_app.votes_shards());
+    _contributor CONSTANT SMALLINT := COALESCE(_shard, 0);
 BEGIN
 
 PERFORM haf_stats_app.refuse_content_reprocess('process_content_votes', _first_block, _last_block);
 PERFORM haf_stats_app.prepare_batch_ops(COALESCE(_batch_first, _first_block), _last_block, ARRAY[0, 1]);
 
 WITH vote_ops AS MATERIALIZED (
-    SELECT
-        ov.body_value ->> 'voter'                                  AS voter,
-        ov.body_value ->> 'author'                                 AS author,
-        ov.body_value ->> 'permlink'                               AS permlink,
-        (ov.body_value ->> 'weight')::INT                          AS weight,
-        (ov.body_value ->> 'voter') = (ov.body_value ->> 'author') AS is_self,
-        ov.day
-    FROM haf_stats_batch_ops ov
-    WHERE ov.op_type_id = 0   -- hive::protocol::vote_operation
-      AND ov.block_num >= _first_block
+    SELECT *
+    FROM (
+        SELECT
+            v.*,
+            _shard IS NULL OR haf_stats_app.vote_shard_of(v.voter, _shards) = _shard  AS voter_here,
+            _shard IS NULL OR haf_stats_app.vote_shard_of(v.author, _shards) = _shard AS author_here
+        FROM (
+            SELECT
+                ov.body_value ->> 'voter'                                  AS voter,
+                ov.body_value ->> 'author'                                 AS author,
+                ov.body_value ->> 'permlink'                               AS permlink,
+                (ov.body_value ->> 'weight')::INT                          AS weight,
+                (ov.body_value ->> 'voter') = (ov.body_value ->> 'author') AS is_self,
+                ov.day
+            FROM haf_stats_batch_ops ov
+            WHERE ov.op_type_id = 0   -- hive::protocol::vote_operation
+              AND ov.block_num >= _first_block
+        ) v
+    ) f
+    WHERE f.voter_here OR f.author_here
 ),
 -- post_engagement_votes: this batch's votes per voted post (upvotes + downvotes; unvotes
 -- (weight=0) are retractions not engagement). Pre-aggregate to distinct (author, permlink)
@@ -2352,22 +2550,31 @@ batch_votes AS (
     FROM (
         SELECT vo.author, vo.permlink, COUNT(*) AS cnt
         FROM vote_ops vo
-        WHERE vo.weight != 0 AND NOT _hivemind
+        WHERE vo.weight != 0 AND vo.author_here AND NOT _hivemind
         GROUP BY vo.author, vo.permlink
     ) agg
     JOIN hafd.accounts a ON a.name = agg.author
 ),
--- The day of each key's first root comment op in the batch (see the header).
+-- The day of each key's first root comment op in the batch (see the header), of the shard's
+-- authors.
 batch_roots AS (
-    SELECT DISTINCT ON (ov.body_value ->> 'author', ov.body_value ->> 'permlink')
-        ov.body_value ->> 'author'   AS author,
-        ov.body_value ->> 'permlink' AS permlink,
-        ov.day
-    FROM haf_stats_batch_ops ov
-    WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
-      AND ov.body_value ->> 'parent_author' = ''
-      AND NOT _hivemind
-    ORDER BY ov.body_value ->> 'author', ov.body_value ->> 'permlink', ov.op_id
+    SELECT DISTINCT ON (r.author, r.permlink)
+        r.author,
+        r.permlink,
+        r.day
+    FROM (
+        SELECT
+            ov.body_value ->> 'author'   AS author,
+            ov.body_value ->> 'permlink' AS permlink,
+            ov.day,
+            ov.op_id
+        FROM haf_stats_batch_ops ov
+        WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
+          AND ov.body_value ->> 'parent_author' = ''
+          AND NOT _hivemind
+    ) r
+    WHERE _shard IS NULL OR haf_stats_app.vote_shard_of(r.author, _shards) = _shard
+    ORDER BY r.author, r.permlink, r.op_id
 ),
 voted_posts AS (
     SELECT bv.author_id, bv.permlink, bv.cnt, COALESCE(pe.post_day, br.day) AS post_day
@@ -2388,41 +2595,40 @@ post_votes AS (
 -- The post's creation-day may be old; record it so its engagement period is re-rolled by the
 -- boundary hook (the forward block-window refresh would never revisit it).
 stage_touched_engagement AS (
-    INSERT INTO haf_stats_backend.engagement_vote_touched_days (day)
-    SELECT DISTINCT vp.post_day FROM voted_posts vp
-    ON CONFLICT (day) DO NOTHING
+    INSERT INTO haf_stats_app.vote_shard_touched_days (shard, day)
+    SELECT DISTINCT _contributor, vp.post_day FROM voted_posts vp
+    ON CONFLICT (shard, day) DO NOTHING
 ),
 -- Per-account: votes cast (voter) and votes received (author).
 vote_contrib AS (
     SELECT voter AS account_name, day, COUNT(*) AS votes_cast, 0::BIGINT AS votes_received
     FROM vote_ops
+    WHERE voter_here
     GROUP BY voter, day
     UNION ALL
     SELECT author AS account_name, day, 0, COUNT(*)
     FROM vote_ops
+    WHERE author_here
     GROUP BY author, day
 ),
--- Network-wide daily counters (additive across batches).
-daily AS (
+-- Network-wide daily counters (additive across batches), each vote in its voter's shard.
+shard_days AS (
+    INSERT INTO haf_stats_app.vote_shard_days AS d (shard, day, upvotes, downvotes, unvotes, self_votes)
     SELECT
+        _contributor,
         day,
-        COUNT(*) FILTER (WHERE weight > 0) AS upvotes,
-        COUNT(*) FILTER (WHERE weight < 0) AS downvotes,
-        COUNT(*) FILTER (WHERE weight = 0) AS unvotes,
-        COUNT(*) FILTER (WHERE is_self)    AS self_votes
+        COUNT(*) FILTER (WHERE weight > 0),
+        COUNT(*) FILTER (WHERE weight < 0),
+        COUNT(*) FILTER (WHERE weight = 0),
+        COUNT(*) FILTER (WHERE is_self)
     FROM vote_ops
+    WHERE voter_here
     GROUP BY day
-),
-upsert_counts AS (
-    INSERT INTO haf_stats_backend.network_vote_daily AS nvd
-        (day, upvotes, downvotes, unvotes, self_votes)
-    SELECT day, upvotes, downvotes, unvotes, self_votes
-    FROM daily
-    ON CONFLICT (day) DO UPDATE SET
-        upvotes    = nvd.upvotes    + EXCLUDED.upvotes,
-        downvotes  = nvd.downvotes  + EXCLUDED.downvotes,
-        unvotes    = nvd.unvotes    + EXCLUDED.unvotes,
-        self_votes = nvd.self_votes + EXCLUDED.self_votes
+    ON CONFLICT (shard, day) DO UPDATE SET
+        upvotes    = d.upvotes    + EXCLUDED.upvotes,
+        downvotes  = d.downvotes  + EXCLUDED.downvotes,
+        unvotes    = d.unvotes    + EXCLUDED.unvotes,
+        self_votes = d.self_votes + EXCLUDED.self_votes
 ),
 -- Distinct (day, voter) presence set, resolved to account id once per pair. The
 -- counters above never touch hafd.accounts, so an (impossible) unknown voter can
@@ -2437,6 +2643,7 @@ voter_ids AS MATERIALIZED (
     FROM (
         SELECT DISTINCT vo.day, vo.voter
         FROM vote_ops vo
+        WHERE vo.voter_here
     ) vd
 ),
 network_voters AS (
@@ -2462,8 +2669,60 @@ ON CONFLICT (account_id, day) DO UPDATE SET
     votes_cast     = avd.votes_cast     + EXCLUDED.votes_cast,
     votes_received = avd.votes_received + EXCLUDED.votes_received;
 
--- The get_network_vote_stats rollup, as process_content_stats_range refreshes the content one:
--- on the batch's own record, so the two never write the same deferred_rollup_refreshes row.
+IF _shard IS NULL THEN
+    PERFORM haf_stats_app.process_content_votes_rollup(_first_block, _last_block);
+END IF;
+
+END;
+$$;
+
+-- What the votes shards left in their contributions (see "Shard contributions" above) for the
+-- batch _first_block.._last_block, once every shard has applied it, and the get_network_vote_stats
+-- rollup's refresh on the 1200-block boundary: process_content_votes with no shard runs it itself,
+-- and the votes processor group once its last shard has applied the batch (run_shard_rollup,
+-- db/process_block_range.sql).
+DROP FUNCTION IF EXISTS haf_stats_app.process_content_votes_rollup;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_content_votes_rollup(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _first_day DATE;
+    _last_day DATE;
+    _timed BOOLEAN;
+    _t TIMESTAMPTZ;
+BEGIN
+
+WITH days AS (
+    DELETE FROM haf_stats_app.vote_shard_days
+    RETURNING day, upvotes, downvotes, unvotes, self_votes
+)
+INSERT INTO haf_stats_backend.network_vote_daily AS nvd
+    (day, upvotes, downvotes, unvotes, self_votes)
+SELECT day, SUM(upvotes), SUM(downvotes), SUM(unvotes), SUM(self_votes)
+FROM days
+GROUP BY day
+ON CONFLICT (day) DO UPDATE SET
+    upvotes    = nvd.upvotes    + EXCLUDED.upvotes,
+    downvotes  = nvd.downvotes  + EXCLUDED.downvotes,
+    unvotes    = nvd.unvotes    + EXCLUDED.unvotes,
+    self_votes = nvd.self_votes + EXCLUDED.self_votes;
+
+-- Apart from engagement_touched_days, which process_content_rollup writes, maybe at once.
+WITH touched AS (
+    DELETE FROM haf_stats_app.vote_shard_touched_days
+    RETURNING day
+)
+INSERT INTO haf_stats_backend.engagement_vote_touched_days (day)
+SELECT DISTINCT day FROM touched
+ON CONFLICT (day) DO NOTHING;
+
+-- The get_network_vote_stats rollup, as process_content_rollup refreshes the content one: on its
+-- own record, so the two never write the same deferred_rollup_refreshes row.
 SELECT w.first_day, w.last_day INTO _first_day, _last_day
 FROM haf_stats_app.content_refresh_window(_first_block, _last_block) AS w;
 IF _first_day IS NOT NULL THEN
@@ -2472,7 +2731,7 @@ IF _first_day IS NOT NULL THEN
         _timed := current_setting('haf_stats.processor_timings', TRUE) = 'on';
         IF _timed THEN _t := clock_timestamp(); END IF;
         PERFORM haf_stats_app.refresh_network_vote_periods(_first_day, _last_day);
-        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('refresh_network_vote_periods', _first_block, _last_block, _t, '{}', 'process_content_votes'); END IF;
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('refresh_network_vote_periods', _first_block, _last_block, _t, '{}', 'process_content_votes_rollup'); END IF;
     END IF;
     -- During massive sync this restates the periods that can no longer change, once a month of
     -- chain time, so the voter set does not keep a whole replay's rows until the deferred refresh.

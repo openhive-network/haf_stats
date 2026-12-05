@@ -114,7 +114,8 @@ reported them, longest first. A group no batch has reported yet, as every group 
 by a fixed weight (_FIRST_BATCH_SECONDS: about what each took per 10k-block batch past 55M on
 steem-20, a group's split evenly among its shards), never by call order, which put financial,
 content and network on one connection (#190). A shard is named <group>_<i>
-(haf_stats_app.users_shards(), custom_json_shards()), and two shards of one group never share a
+(haf_stats_app.sharded_groups(): users, votes, content and custom_json), and two shards of one
+group never share a
 connection while another connection has none of that group: each group goes to a connection with
 the fewest shards of its own group so far, so with more shards than connections the extra ones
 spread one per connection, and among those to the one whose groups so far add up to the least time,
@@ -653,14 +654,14 @@ def _results(futures: Sequence[Future[Any]]) -> list[Any]:
 _SHARD_SUFFIX = re.compile(r"_\d+$")
 
 # Seconds per 10k-block batch past 55M on steem-20 of each group (#186), all of a sharded group's
-# shards together, and of one this does not name. votes and content are content's 3.7 s split as
-# CI's blocks 3M-5M split it (#188), not yet measured past 55M.
+# shards together, and of one this does not name. votes and content are their mean over three
+# batches at 62.7M, as one group each.
 _FIRST_BATCH_SECONDS: dict[str, float] = {
     "financial": 1.7,
     "users_ops": 0.3,
     "users": 5.0,
-    "votes": 2.0,
-    "content": 1.8,
+    "votes": 3.6,
+    "content": 4.7,
     "custom_json": 6.4,
     "network": 1.6,
 }
