@@ -55,11 +55,12 @@
 #                     runs the same four steps; keep them in step); then
 #                     scripts/processor_timings_report.py over both logs:
 #                     processor-timings.json and its table. Alongside all of that, from
-#                     the step's start: tests/ci_parallel_sync_equality.sh, on three
+#                     the step's start: tests/ci_parallel_sync_equality.sh, on four
 #                     clones of its own: blocks 1..3,000,000 synced at parallelism 1, and
 #                     at 4 through an injected group failure and a partly applied batch
-#                     then resumed at 4 (after an emulated crash) and at 1, give identical
-#                     tables (parallel-equality.log, parallel-equality/; .gitlab-ci.yml's
+#                     then resumed at 4 (after an emulated crash) and at 1, and at 4
+#                     through batches left in flight by older installs' groups and carried
+#                     over by an install, give identical tables (parallel-equality.log, parallel-equality/; .gitlab-ci.yml's
 #                     sync job runs it too, with the same blocks, after its sync)
 #   - pattern         pattern-test: tavern -m 'not negative and not synthetic' against
 #                     PostgREST over the clone (anon role haf_stats_user); one junit
