@@ -9,9 +9,10 @@ DRIVER_LOG is haf_app_driver.py's output (with --server-messages=INFO) for a run
 haf_stats.processor_timings = on (db/process_block_range.sql): one
 `haf_stats_processor_timing {...}` line per processor per batch (process_custom_json: one per
 shard of the custom_json group; process_account_cohorts and process_active_users: one per shard
-of the users group; the shared staging's steps: one per part of the stage they
-load; see below for how they add up), one per rollup refresh a processor
-ran, and one `haf_stats_operation_counts {...}` line per batch. Every other line is ignored. The
+of the users group; process_content_votes: one per shard of the votes group;
+process_content_stats and process_content_cohorts: one per shard of the content group; the
+shared staging's steps: one per part of the stage they load; see below for how they add up), one
+per rollup refresh a processor ran, and one `haf_stats_operation_counts {...}` line per batch. Every other line is ignored. The
 batches must cover blocks N..M exactly, each with every processor timed once (or once per shard)
 and its operations counted once; anything else -- no timings at all, a line that is not JSON, a
 negative time, a missing or unknown step, a refresh credited to the wrong processor, a gap or an
@@ -42,8 +43,8 @@ in: the group, or the staging, that bounds the parallel sync.
 A step timed in parts counts, in a batch whose parts ran at once, as its slowest part, the step's
 wall time, and "concurrent_parts" holds, per such step, those batches' wall time beside the sum
 of their parts' seconds; otherwise the parts ran one after another on one
-connection, and the step counts as their sum. The custom_json and users groups' shards are
-processor groups of their own, so in a batch of the parallel path (one with a phase line) they ran on the worker
+connection, and the step counts as their sum. The custom_json, users, votes and content groups'
+shards are processor groups of their own, so in a batch of the parallel path (one with a phase line) they ran on the worker
 connections at once -- with fewer connections than groups, a connection runs its shards one after
 another, and the slowest shard understates the step's wall time. A batch whose phase line has more
 than one staging round trip ("stage_level_seconds") had its staging split: after the slot, the
@@ -94,6 +95,9 @@ PROCESSORS: tuple[str, ...] = (
     "process_network_ops",
     "process_network_custom_json",
     "process_witness_blocks",
+    "process_content_votes_rollup",
+    "process_content_rollup",
+    "process_content_cohorts_rollup",
     "process_daily_retention",
 )
 
@@ -109,10 +113,10 @@ REFRESHES: dict[str, str] = {
     "refresh_account_cohort_retention": "process_account_cohorts",
     "refresh_active_users_periods": "process_active_users",
     "refresh_active_users_account_monthly": "process_active_users",
-    "refresh_network_vote_periods": "process_content_votes",
-    "refresh_network_content_periods": "process_content_stats",
-    "refresh_engagement_touched": "process_content_stats",
-    "refresh_author_cohort_retention": "process_content_cohorts",
+    "refresh_network_vote_periods": "process_content_votes_rollup",
+    "refresh_network_content_periods": "process_content_rollup",
+    "refresh_engagement_touched": "process_content_rollup",
+    "refresh_author_cohort_retention": "process_content_cohorts_rollup",
 }
 
 #: The phases scripts/haf_stats_parallel.py times in each batch of the parallel path, in order.
@@ -122,7 +126,8 @@ PHASES: tuple[str, ...] = ("begin", "staging", "groups", "finish")
 #: parallel path ("parallel"), or those whose staging was split ("split").
 _CONCURRENT_PARTS: dict[str, str] = {
     **{step: "split" for step in PROCESSORS if step in STAGING_STEPS},
-    **dict.fromkeys(("process_account_cohorts", "process_active_users", "process_custom_json"), "parallel")}
+    **dict.fromkeys(("process_account_cohorts", "process_active_users", "process_custom_json", "process_content_votes",
+                     "process_content_stats", "process_content_cohorts"), "parallel")}
 
 #: The "reads" entry that stands for every non-virtual op type.
 NON_VIRTUAL = "non_virtual"

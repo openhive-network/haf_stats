@@ -48,6 +48,7 @@ services:
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /community_fixture.sql &&
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /hivemind_oracle_fixture.sql &&
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /mainnet_community_fixture.sql &&
+        PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /ci_content_shards_equality.sql &&
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /community_vs_hivemind.sql &&
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /ci_hivemind_source.sql &&
         PGPASSWORD=postgres psql -h postgres -U postgres -d haf_block_log -v ON_ERROR_STOP=1 -f /ci_hivemind_wait_locks.sql &&
@@ -157,6 +158,9 @@ services:
       - ../tests/hivemind_oracle_fixture.sql:/hivemind_oracle_fixture.sql:ro
       # Real mainnet threads replayed as raw ops, checked against hivemind's own verdict.
       - ../tests/mainnet_community_fixture.sql:/mainnet_community_fixture.sql:ro
+      # The votes and content shards and their rollups against the unsharded processors, over
+      # the two community fixtures' blocks.
+      - ../tests/ci_content_shards_equality.sql:/ci_content_shards_equality.sql:ro
       - ../tests/parity/community_vs_hivemind.sql:/community_vs_hivemind.sql:ro
       # The hivemind content source over the same synthetic content, against the internal
       # source, plus its batch-end clamp to hivemind's head. Needs the cohort processor, which

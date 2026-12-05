@@ -170,10 +170,16 @@ $$;
 -- Incremental processor
 -- ---------------------------------------------------------------------------
 
+-- _shard, when given, is a shard of the content processor group (content_shards(),
+-- db/process_block_range.sql): steps 1 and 2 for the accounts whose id is _shard modulo the number
+-- of shards, which read only the network_author_daily rows the shard's process_content_stats
+-- wrote; step 3, which reads every shard's members, is process_content_cohorts_rollup, run once
+-- every shard has applied the batch. NULL is the whole batch, every step.
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_cohorts;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_cohorts(
     _first_block INT,
-    _last_block INT
+    _last_block INT,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -182,9 +188,7 @@ AS $$
 DECLARE
     _first_block_time TIMESTAMP;
     _block_time TIMESTAMP;
-    _from_month DATE;
-    _timed BOOLEAN;
-    _t TIMESTAMPTZ;
+    _shards CONSTANT INT := cardinality(haf_stats_app.content_shards());
 BEGIN
     SELECT created_at INTO _first_block_time FROM hafd.blocks WHERE num = _first_block;
     SELECT created_at INTO _block_time FROM hafd.blocks WHERE num = _last_block;
@@ -213,6 +217,7 @@ BEGIN
         fp.first_post_at
     FROM first_posts fp
     JOIN hafd.accounts a ON a.name = fp.author
+    WHERE _shard IS NULL OR a.id % _shards = _shard
     ON CONFLICT (account_id) DO NOTHING;
 
     -- Step 2: Set retention flags from the canonical created-content author set.
@@ -254,6 +259,7 @@ BEGIN
               -- restricted to this batch's span and no later batch re-scans those
               -- create days. _first_block_time::DATE - 180 matches that lower bound.
               AND first_post_at >= (_first_block_time::DATE - 180)
+              AND (_shard IS NULL OR account_id % _shards = _shard)
         ) p
         JOIN haf_stats_backend.network_author_daily nad
               ON nad.author_id = p.account_id
@@ -265,6 +271,30 @@ BEGIN
     WHERE acm.account_id = ra.account_id
       AND (ra.hit_30 OR ra.hit_90 OR ra.hit_180);
 
+    IF _shard IS NULL THEN
+        PERFORM haf_stats_app.process_content_cohorts_rollup(_first_block, _last_block);
+    END IF;
+END;
+$$;
+
+-- Step 3 of process_content_cohorts over the batch _first_block.._last_block: process_content_cohorts
+-- with no shard runs it itself, and the content processor group once its last shard has applied the
+-- batch (run_shard_rollup, db/process_block_range.sql).
+DROP FUNCTION IF EXISTS haf_stats_app.process_content_cohorts_rollup;
+CREATE OR REPLACE FUNCTION haf_stats_app.process_content_cohorts_rollup(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _block_time TIMESTAMP;
+    _from_month DATE;
+    _timed BOOLEAN;
+    _t TIMESTAMPTZ;
+BEGIN
     -- Step 3: Recompute cohort retention summary from member flags.
     --
     -- Disclosure is per-member: refresh_author_cohort_retention counts a member
@@ -275,6 +305,7 @@ BEGIN
     -- massive sync it is recorded instead, from its earliest cohort month (see
     -- defer_rollup_refresh, db/deferred_rollup_refreshes.sql).
     IF (_last_block / 1200) <> ((_first_block - 1) / 1200) THEN
+        SELECT created_at INTO _block_time FROM hafd.blocks WHERE num = _last_block;
         _from_month := (
             DATE_TRUNC('month', _block_time - INTERVAL '180 days')
             - INTERVAL '1 month'
@@ -284,7 +315,7 @@ BEGIN
             _timed := current_setting('haf_stats.processor_timings', TRUE) = 'on';
             IF _timed THEN _t := clock_timestamp(); END IF;
             PERFORM haf_stats_app.refresh_author_cohort_retention(_block_time, _from_month);
-            IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_author_cohort_retention', _first_block, _last_block, _t, '{}', 'process_content_cohorts'); END IF;
+            IF _timed THEN _t := haf_stats_app.report_processor_timing('refresh_author_cohort_retention', _first_block, _last_block, _t, '{}', 'process_content_cohorts_rollup'); END IF;
         END IF;
     END IF;
 END;

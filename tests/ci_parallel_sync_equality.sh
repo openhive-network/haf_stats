@@ -16,9 +16,11 @@
 # Each clone gets the app installed and is synced from scratch to STOP_BLOCK by
 # haf_app_driver.py, as scripts/process_blocks.sh runs it:
 #
-#   single    at parallelism 1: the registered process_blocks procedure, with the users group
-#             one group, unsharded (haf_stats_app.users_shards() redefined as {users}), so every
-#             table the users shards write is compared with what the one group writes. It reports
+#   single    at parallelism 1: the registered process_blocks procedure, with the users, votes and
+#             content groups one group each, unsharded (haf_stats_app.users_shards(),
+#             votes_shards() and content_shards() redefined as {users}, {votes} and {content}), so
+#             every table the shards and their rollups write is compared with what the one group
+#             writes. It reports
 #             the retained days whose active_user_ops_daily counts fewer operations than the day's
 #             active_users_daily ops add up to: an operation signed by several accounts, counted
 #             once, whose signers may be in different users shards;
@@ -29,25 +31,31 @@
 #             the users_1 and users_3 shards of the users group once each, on their first
 #             active_users_daily row in that batch (users_3, the last shard, owns the users
 #             rollups' refreshes), the users_ops group once, on its first active_user_ops_daily
-#             row in that batch, and the votes group once, on its first account_vote_daily row in
-#             that batch, so that the content group commits the batch's posts without its votes.
-#             The driver must stop on one of them (a group dealt after a failed one on its
+#             row in that batch, the votes_1 shard of the votes group once, on its first
+#             account_vote_daily row in that batch, so that the content shards commit the batch's
+#             posts without all its votes, and the content_2 shard of the content group once, on
+#             its first account_content_daily row in that batch, so that the content rollup waits for
+#             it with the other shards' contributions committed. The driver must stop on one of them (a group dealt after a failed one on its
 #             connection does not run) with the context before that batch, the batch's four
 #             shared stages committed (they are staged before any group starts, while the batch
 #             before it runs or right before its own groups) and the other groups' progress
 #             rows committed for it, each group's that shared no connection with a failed one. Then the
-#             triggers are dropped, the network, votes and users_ops groups and the
-#             custom_json_1, users_1 and users_3 shards apply the first half of the
-#             batch on their own, as a delivery of the batch cut short would have left them.
-#             With that batch in flight, an install of eight users shards and one of two must
-#             each refuse, naming users_1 and users_3 (require_unchanged_shards), the sync with
-#             eight installed must refuse too, and no table may change; with the four defined
-#             again the batch passes, its progress rows kept. Then the server crash's reset of every
+#             triggers are dropped, the network and users_ops groups and the custom_json_1,
+#             users_1, users_3, votes_1 and content_2 shards apply the first half of the
+#             batch on their own, as a delivery of the batch cut short would have left them, which
+#             leaves the shards' contributions for their rollups (neither shard is the last of its
+#             group to apply the whole batch).
+#             With that batch in flight, an install of eight users, votes and content shards and
+#             one of two must each refuse, naming users_1, users_3, votes_1 and content_2
+#             (require_unchanged_shards), the sync with eight installed must refuse too, and no
+#             table may change; with the four defined again the batch passes, its progress rows
+#             kept. Then the server crash's reset of every
 #             UNLOGGED haf_stats_app table is emulated: the shared staging of the batch, and of
 #             the next range, staged ahead before any of its groups started, is gone, and the
 #             progress rows stay. The sync is resumed to STOP_BLOCK at parallelism 4: the other
-#             groups skip the batch, the network and votes groups and the shards stage and apply
-#             the rest of it (haf_stats_app.processor_group_from past the first block), and the next batch is
+#             groups skip the batch, the network group and the shards stage and apply the rest of
+#             it (haf_stats_app.processor_group_from past the first block), the last votes and
+#             content shards to commit it run their groups' rollups, and the next batch is
 #             staged again. This leg stages with HAF_STATS_SPLIT_STAGING_SECONDS=0, each step of a
 #             staging level on a connection of its own, and before the resume a trigger fails the
 #             authored_ops_1 step (a part of authored_ops) of the batch after the failed one
@@ -56,22 +64,26 @@
 #             the batch again, stages the rest;
 #   serial    the same failures and partial batch, with the staging kept, then resumed at
 #             parallelism 1: the single-session process_block_range skips what the groups
-#             and shards have applied. Before the failure, from the sync's start, a session of
+#             and shards have applied, and runs the votes and content rollups after their shards.
+#             Before the failure, from the sync's start, a session of
 #             its own holds the daily retention's lock (run_daily_retention), so every batch's
 #             retention waits on it, open, while later batches' groups apply; it is released
 #             only once three more batches have committed past the first block whose day moves
 #             the retention window past the first block's month, so the retentions it held have
 #             rows to move, which they then move beside the batches after them.
-#   migrate   at parallelism 4, a batch left in flight five times, before FAIL_BLOCK, by a
+#   migrate   at parallelism 4, a batch left in flight six times, before FAIL_BLOCK, by a
 #             failed staging of its slot, then applied in part by this install's groups, which
 #             an install of the same sources (a restart mid-batch) must pass with the progress
 #             rows kept, or as an install from before #186
 #             (the users group unsharded, counting the batch's operations) or from before #190
 #             (four users shards, users_0 counting them, no users_ops group) would have left it,
 #             with the group that counted the operations committed and not; that group is
-#             emulated by users_ops and it applying the share, users_ops' progress row deleted.
+#             emulated by users_ops and it applying the share, users_ops' progress row deleted;
+#             or as an install from before the votes and content shards would have left it, the
+#             votes and content groups committed, emulated by their shards applying the share,
+#             their rollups with it, and their progress rows replaced by the groups'.
 #             Then the install of the sources must carry each batch over to the current groups
-#             (users_ops having applied what the counting group had, the unsharded group's share
+#             (users_ops having applied what the counting group had, an unsharded group's share
 #             every shard's), and the sync resumes it. Its tables are compared but for the
 #             rollups those installs refresh (install_rollups below).
 #
@@ -137,15 +149,29 @@ install_app() {
         POSTGRES_USER="$haf_user" POSTGRES_DB="$1" bash scripts/install_app.sh) > "$3" 2>&1
 }
 
-# N DIR: a copy of the install tree in DIR whose users group has N shards. DIR is outside the
-# repository: the unit tests take every .sql file under it for one of the app's.
+# N DIR: a copy of the install tree in DIR whose users, votes and content groups have N shards
+# each. DIR is outside the repository: the unit tests take every .sql file under it for one of the
+# app's.
 shard_sources() {
-    local list
-    list="$(seq -f "'users_%g'" 0 $(($1 - 1)) | paste -sd, - | sed 's/,/, /g')"
+    local list family
     cp -r "$sources/." "$2" || return 1
-    sed -i "s/SELECT ARRAY\['users_0', 'users_1', 'users_2', 'users_3'\]::TEXT \[\];/SELECT ARRAY[$list]::TEXT [];/" "$2/db/process_block_range.sql"
-    grep -q "SELECT ARRAY\[$list\]::TEXT \[\];" "$2/db/process_block_range.sql" \
-        || { echo "could not set $1 users shards in $2/db/process_block_range.sql"; return 1; }
+    for family in users votes content; do
+        list="$(seq -f "'${family}_%g'" 0 $(($1 - 1)) | paste -sd, - | sed 's/,/, /g')"
+        sed -i "s/SELECT ARRAY\['${family}_0', '${family}_1', '${family}_2', '${family}_3'\]::TEXT \[\];/SELECT ARRAY[$list]::TEXT [];/" "$2/db/process_block_range.sql"
+        grep -q "SELECT ARRAY\[$list\]::TEXT \[\];" "$2/db/process_block_range.sql" \
+            || { echo "could not set $1 $family shards in $2/db/process_block_range.sql"; return 1; }
+    done
+}
+
+# DB: the users, votes and content groups' four shards defined again, as this install defines them.
+four_shards() {
+    q "$1" "SET ROLE haf_stats_owner;
+            CREATE OR REPLACE FUNCTION haf_stats_app.users_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+            AS \$\$ SELECT ARRAY['users_0', 'users_1', 'users_2', 'users_3']::TEXT [] \$\$;
+            CREATE OR REPLACE FUNCTION haf_stats_app.votes_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+            AS \$\$ SELECT ARRAY['votes_0', 'votes_1', 'votes_2', 'votes_3']::TEXT [] \$\$;
+            CREATE OR REPLACE FUNCTION haf_stats_app.content_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+            AS \$\$ SELECT ARRAY['content_0', 'content_1', 'content_2', 'content_3']::TEXT [] \$\$;" >/dev/null
 }
 
 # DB LOG PARALLELISM [SPLIT_SECONDS]: the driver to stop_block, with SPLIT_SECONDS as
@@ -175,9 +201,13 @@ sync_single() {
     local t0=$SECONDS
     q "$single" "SET ROLE haf_stats_owner;
                  CREATE OR REPLACE FUNCTION haf_stats_app.users_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
-                 AS \$\$ SELECT ARRAY['users']::TEXT [] \$\$;" >/dev/null || return 1
-    [ "$(q "$single" "SELECT 'users' = ANY(haf_stats_app.processor_groups())")" = t ] \
-        || { echo "the single-session clone's groups are not the unsharded users group"; return 1; }
+                 AS \$\$ SELECT ARRAY['users']::TEXT [] \$\$;
+                 CREATE OR REPLACE FUNCTION haf_stats_app.votes_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+                 AS \$\$ SELECT ARRAY['votes']::TEXT [] \$\$;
+                 CREATE OR REPLACE FUNCTION haf_stats_app.content_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+                 AS \$\$ SELECT ARRAY['content']::TEXT [] \$\$;" >/dev/null || return 1
+    [ "$(q "$single" "SELECT haf_stats_app.processor_groups() @> ARRAY['users', 'votes', 'content']")" = t ] \
+        || { echo "the single-session clone's groups are not the unsharded users, votes and content groups"; return 1; }
     sync_to_stop "$single" "$out/single.log" 1 || { echo "the single-session sync failed:"; tail -40 "$out/single.log"; return 1; }
     echo "single-session sync to $stop_block: $((SECONDS - t0))s"
     local multi
@@ -292,7 +322,7 @@ wait_for_retention_hold() {
 fail_and_resume() {
     local name="$1" db="$2" resume_parallelism="$3" crash="$4" log="$out/$1.log" t0=$SECONDS split="" holder="" hold_log="$out/$1-retention-hold.log"
     [ "$crash" != crash ] || split=0
-    local fail_day day_start state at rows continuing network shard shards context batch_end half left staged
+    local fail_day day_start state at rows continuing network shard shards context batch_end half left staged pending content
     fail_day="$(q "$db" "SELECT created_at::DATE FROM hafd.blocks WHERE num = $fail_block")" || return 1
     [ -n "$fail_day" ] || { echo "block $fail_block is not in HAF"; return 1; }
     day_start="$(q "$db" "SELECT MIN(num) FROM hafd.blocks WHERE created_at::DATE = DATE '$fail_day'")" || return 1
@@ -376,14 +406,17 @@ fail_and_resume() {
         \$\$;
         CREATE TRIGGER ci_fail_users_ops_once BEFORE INSERT ON haf_stats_backend.active_user_ops_daily
         FOR EACH ROW EXECUTE FUNCTION haf_stats_app.ci_fail_users_ops_once();
+        -- A votes shard's accounts are those whose name hashes to it (vote_shard_of).
         CREATE SEQUENCE haf_stats_app.ci_fail_votes_once;
         CREATE FUNCTION haf_stats_app.ci_fail_votes_once() RETURNS TRIGGER LANGUAGE plpgsql AS \$\$
         DECLARE
             _range TEXT := NULLIF(current_setting('haf_stats.batch_ops_range', TRUE), '');
         BEGIN
-            IF split_part(_range, ':', 1)::INT <= $day_start AND split_part(_range, ':', 2)::INT >= $day_start THEN
+            IF split_part(_range, ':', 1)::INT <= $day_start AND split_part(_range, ':', 2)::INT >= $day_start
+               AND haf_stats_app.vote_shard_of((SELECT a.name FROM hafd.accounts AS a WHERE a.id = NEW.account_id),
+                                               cardinality(haf_stats_app.votes_shards())) = 1 THEN
                 IF nextval('haf_stats_app.ci_fail_votes_once') = 1 THEN
-                    RAISE EXCEPTION 'ci: injected votes group failure at blocks %', _range;
+                    RAISE EXCEPTION 'ci: injected votes_1 shard failure at blocks %', _range;
                 END IF;
             END IF;
             RETURN NEW;
@@ -391,6 +424,24 @@ fail_and_resume() {
         \$\$;
         CREATE TRIGGER ci_fail_votes_once BEFORE INSERT ON haf_stats_backend.account_vote_daily
         FOR EACH ROW EXECUTE FUNCTION haf_stats_app.ci_fail_votes_once();
+        -- content_2's own rows: the rollup, which credits replies to any account's row, cannot run
+        -- for the batch while content_2 has not applied it.
+        CREATE SEQUENCE haf_stats_app.ci_fail_content_once;
+        CREATE FUNCTION haf_stats_app.ci_fail_content_once() RETURNS TRIGGER LANGUAGE plpgsql AS \$\$
+        DECLARE
+            _range TEXT := NULLIF(current_setting('haf_stats.batch_ops_range', TRUE), '');
+        BEGIN
+            IF split_part(_range, ':', 1)::INT <= $day_start AND split_part(_range, ':', 2)::INT >= $day_start THEN
+                IF nextval('haf_stats_app.ci_fail_content_once') = 1 THEN
+                    RAISE EXCEPTION 'ci: injected content_2 shard failure at blocks %', _range;
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        \$\$;
+        CREATE TRIGGER ci_fail_content_once BEFORE INSERT ON haf_stats_backend.account_content_daily
+        FOR EACH ROW WHEN (NEW.account_id % cardinality(haf_stats_app.content_shards()) = 2)
+        EXECUTE FUNCTION haf_stats_app.ci_fail_content_once();
     " >/dev/null || return 1
 
     if [ "$crash" != crash ]; then
@@ -411,7 +462,7 @@ fail_and_resume() {
     fi
     # A group dealt after a failed one on its connection does not run, which leaves it as its own
     # failure would: without a progress row for the batch, as the counts below require.
-    grep -q "ci: injected \(network group\|custom_json_1 shard\|users_1 shard\|users_3 shard\|users_ops group\|votes group\) failure" "$log" \
+    grep -q "ci: injected \(network group\|custom_json_1 shard\|users_1 shard\|users_3 shard\|users_ops group\|votes_1 shard\|content_2 shard\) failure" "$log" \
         || { echo "FAIL: $name: the parallel sync stopped, but not on an injected failure:"; tail -40 "$log"; return 1; }
     state="$(q "$db" "
         SELECT s.last_processed_block
@@ -425,17 +476,17 @@ fail_and_resume() {
                || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name = 'users_1')
                || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress
                           WHERE group_name = ANY(haf_stats_app.users_shards()))
-               || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name = 'votes')
+               || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name IN ('votes_1', 'content_2'))
                || ' ' || (SELECT COUNT(*) FROM haf_stats_app.processor_group_progress WHERE group_name IN ('users_3', 'users_ops'))
                || ' ' || hive.app_get_current_block_num('haf_stats')
                || ' ' || (SELECT COALESCE(MAX(last_block), 0) FROM haf_stats_app.processor_group_progress)
         FROM haf_stats_app.app_status AS s")" || return 1
     read -r at rows continuing network shard shards users_shard users_shards votes users_last context batch_end <<< "$state"
-    echo "$name, after the failure: app_status $at, context $context, $rows progress rows ($continuing for the batch $((at + 1))..$batch_end, $network for network, $shards for custom_json shards, $shard for custom_json_1, $users_shards for users shards, $users_shard for users_1, $users_last for users_3 and users_ops, $votes for votes)"
+    echo "$name, after the failure: app_status $at, context $context, $rows progress rows ($continuing for the batch $((at + 1))..$batch_end, $network for network, $shards for custom_json shards, $shard for custom_json_1, $users_shards for users shards, $users_shard for users_1, $users_last for users_3 and users_ops, $votes for votes_1 and content_2)"
     [ "$at" -lt "$fail_block" ] && [ "$at" -gt 0 ] || { echo "FAIL: $name: stopped at block $at, not before $fail_block"; return 1; }
     [ "$context" = "$at" ] || { echo "FAIL: $name: the HAF context ($context) moved apart from app_status ($at)"; return 1; }
     [ "$rows" -ge 1 ] && [ "$rows" = "$continuing" ] && [ "$network" = 0 ] && [ "$shard" = 0 ] && [ "$users_shard" = 0 ] && [ "$users_last" = 0 ] && [ "$votes" = 0 ] \
-        || { echo "FAIL: $name: expected the other groups' progress rows for the failed batch, and none for network, custom_json_1, users_1, users_3, users_ops or votes"; return 1; }
+        || { echo "FAIL: $name: expected the other groups' progress rows for the failed batch, and none for network, custom_json_1, users_1, users_3, users_ops, votes_1 or content_2"; return 1; }
     # The groups are dealt by the last batch's seconds, so which share a connection with a failed
     # one varies: the driver logs each failed connection's groups. Every other group, shards of
     # the failed groups' groups among them, must have committed the batch on its own.
@@ -464,16 +515,25 @@ fail_and_resume() {
              DROP TRIGGER ci_fail_users_ops_once ON haf_stats_backend.active_user_ops_daily;
              DROP FUNCTION haf_stats_app.ci_fail_users_ops_once(); DROP SEQUENCE haf_stats_app.ci_fail_users_ops_once;
              DROP TRIGGER ci_fail_votes_once ON haf_stats_backend.account_vote_daily;
-             DROP FUNCTION haf_stats_app.ci_fail_votes_once(); DROP SEQUENCE haf_stats_app.ci_fail_votes_once;" >/dev/null || return 1
+             DROP FUNCTION haf_stats_app.ci_fail_votes_once(); DROP SEQUENCE haf_stats_app.ci_fail_votes_once;
+             DROP TRIGGER ci_fail_content_once ON haf_stats_backend.account_content_daily;
+             DROP FUNCTION haf_stats_app.ci_fail_content_once(); DROP SEQUENCE haf_stats_app.ci_fail_content_once;" >/dev/null || return 1
     half=$(((at + 1 + batch_end) / 2))
     [ "$half" -lt "$batch_end" ] || { echo "FAIL: $name: the failed batch $((at + 1))..$batch_end is too short to apply in part"; return 1; }
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('network', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('custom_json_1', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('users_1', $((at + 1)), $half)" >/dev/null || return 1
-    q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('votes', $((at + 1)), $half)" >/dev/null || return 1
+    q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('votes_1', $((at + 1)), $half)" >/dev/null || return 1
+    q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('content_2', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('users_3', $((at + 1)), $half)" >/dev/null || return 1
     q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('users_ops', $((at + 1)), $half)" >/dev/null || return 1
-    echo "$name: the network, votes and users_ops groups and the custom_json_1, users_1 and users_3 shards applied $((at + 1))..$half of the batch"
+    echo "$name: the network and users_ops groups and the custom_json_1, users_1, users_3, votes_1 and content_2 shards applied $((at + 1))..$half of the batch"
+    # No shard of votes or content has applied the whole batch with every other one: their
+    # contributions wait for the rollups.
+    pending="$(q "$db" "SELECT (SELECT COUNT(*) FROM haf_stats_app.vote_shard_days) || ' ' || (SELECT COUNT(*) FROM haf_stats_app.content_shard_days)")" || return 1
+    read -r votes content <<< "$pending"
+    [ "$votes" -gt 0 ] && [ "$content" -gt 0 ] \
+        || { echo "FAIL: $name: $votes votes and $content content contribution days wait for the rollups of the batch in flight, not some of each"; return 1; }
     # The users shards that committed part of the batch are at least users_1 and users_3.
     [ "$crash" != crash ] || refuse_shard_changes "$name" "$db" || return 1
     if [ "$crash" = crash ]; then
@@ -497,6 +557,10 @@ fail_and_resume() {
 
     left="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.processor_group_progress")" || return 1
     [ "$left" = 0 ] || { echo "FAIL: $name: $left progress rows left after the resumed sync"; return 1; }
+    left="$(q "$db" "SELECT (SELECT COUNT(*) FROM haf_stats_app.vote_shard_days) + (SELECT COUNT(*) FROM haf_stats_app.vote_shard_touched_days)
+                            + (SELECT COUNT(*) FROM haf_stats_app.content_shard_days) + (SELECT COUNT(*) FROM haf_stats_app.content_shard_replies)
+                            + (SELECT COUNT(*) FROM haf_stats_app.content_shard_creations) + (SELECT COUNT(*) FROM haf_stats_app.content_shard_removed)")" || return 1
+    [ "$left" = 0 ] || { echo "FAIL: $name: $left shard contribution rows left after the resumed sync, which no rollup applied"; return 1; }
     left="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker WHERE first_block <= $stop_block")" || return 1
     [ "$left" = 0 ] || { echo "FAIL: $name: $left shared stages marked complete for a synced range after the resumed sync"; return 1; }
     psql "$haf_url/$db" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$out/$name.checksums"
@@ -555,12 +619,13 @@ progress_rows() {
             FROM haf_stats_app.processor_group_progress"
 }
 
-# NAME DB: with users_1 and users_3 of the four installed users shards having committed part of
-# the batch in flight, an install of eight shards (users_1 and users_3 still among them) and one
-# of two (without them) each refuse, naming them, and so does the sync with eight installed;
-# none of them changes a table. Then the four shards are defined again, as the single clone
-# redefines them rather than by an install, whose rollup refreshes (install_rollups) would leave
-# the tables unlike an uninterrupted sync's; the batch's progress rows then pass as they were.
+# NAME DB: with users_1 and users_3 of the four installed users shards, votes_1 of the votes
+# shards and content_2 of the content shards having committed part of the batch in flight, an
+# install of eight shards of each group (those shards still among them) and one of two (users_3
+# and content_2 not among them) each refuse, naming them, and so does the sync with eight
+# installed; none of them changes a table. Then the four shards are defined again, as the single
+# clone redefines them rather than by an install, whose rollup refreshes (install_rollups) would
+# leave the tables unlike an uninterrupted sync's; the batch's progress rows then pass as they were.
 refuse_shard_changes() {
     local name="$1" db="$2" n src log rows before="$out/$1-before-shards.checksums" after="$out/$1-after-shards.checksums"
     rows="$(progress_rows "$db")" || return 1
@@ -571,27 +636,27 @@ refuse_shard_changes() {
         shard_sources "$n" "$src" || { rm -rf "$src"; return 1; }
         if install_app "$db" "$src" "$log"; then
             rm -rf "$src"
-            echo "FAIL: $name: an install of $n users shards over the batch in flight passed"; return 1
+            echo "FAIL: $name: an install of $n shards over the batch in flight passed"; return 1
         fi
         rm -rf "$src"
-        grep -q "the shards of a processor group changed with a batch in flight (users shards now {users_0, .*}, in flight .*users_1 (of 4) at .*users_3 (of 4) at" "$log" \
-            || { echo "FAIL: $name: the install of $n users shards did not refuse naming users_1 and users_3:"; tail -30 "$log"; return 1; }
-        echo "$name: an install of $n users shards over the batch in flight refused: $(grep -o "the shards of a processor group changed.*" "$log" | head -1)"
+        grep -q "the shards of a processor group changed with a batch in flight (.*users shards now {users_0, [^}]*}, in flight [^;]*users_1 (of 4) at [^;]*users_3 (of 4) at" "$log" \
+            && grep -q "the shards of a processor group changed with a batch in flight (.*votes shards now {votes_0, [^}]*}, in flight [^;]*votes_1 (of 4) at" "$log" \
+            && grep -q "the shards of a processor group changed with a batch in flight (.*content shards now {content_0, [^}]*}, in flight [^;]*content_2 (of 4) at" "$log" \
+            || { echo "FAIL: $name: the install of $n shards did not refuse naming users_1, users_3, votes_1 and content_2:"; tail -30 "$log"; return 1; }
+        echo "$name: an install of $n shards over the batch in flight refused: $(grep -o "the shards of a processor group changed.*" "$log" | head -1)"
         if [ "$n" = 8 ]; then
             log="$out/$name-8-shards.log"
             if sync_to_stop "$db" "$log" 4; then
-                echo "FAIL: $name: the sync with 8 users shards installed passed over the batch in flight"; return 1
+                echo "FAIL: $name: the sync with 8 shards installed passed over the batch in flight"; return 1
             fi
             grep -q "the shards of a processor group changed with a batch in flight" "$log" \
-                || { echo "FAIL: $name: the sync with 8 users shards installed stopped, but not on the shards' change:"; tail -30 "$log"; return 1; }
-            echo "$name: the sync with 8 users shards installed refused the batch in flight"
+                || { echo "FAIL: $name: the sync with 8 shards installed stopped, but not on the shards' change:"; tail -30 "$log"; return 1; }
+            echo "$name: the sync with 8 shards installed refused the batch in flight"
         fi
         psql "$haf_url/$db" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$after" || return 1
-        diff -u "$before" "$after" || { echo "FAIL: $name: a refused change to $n users shards changed the tables"; return 1; }
+        diff -u "$before" "$after" || { echo "FAIL: $name: a refused change to $n shards changed the tables"; return 1; }
     done
-    q "$db" "SET ROLE haf_stats_owner;
-             CREATE OR REPLACE FUNCTION haf_stats_app.users_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
-             AS \$\$ SELECT ARRAY['users_0', 'users_1', 'users_2', 'users_3']::TEXT [] \$\$;" >/dev/null || return 1
+    four_shards "$db" || return 1
     q "$db" "SELECT haf_stats_app.require_unchanged_shards()" >/dev/null \
         || { echo "FAIL: $name: the batch in flight is refused with its own four shards defined again"; return 1; }
     [ "$(progress_rows "$db")" = "$rows" ] || { echo "FAIL: $name: the refused changes of shards changed the progress rows"; return 1; }
@@ -617,13 +682,17 @@ old_groups_sql="CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups() RETU
 #   pre186  before #186: the users group unsharded ('users'), counting the batch's operations;
 #   pre190  before #190: four users shards, users_0 counting them;
 #   current this install's groups, users_ops counting them (COMMITTED is then "users"): the install
-#           changes no group, as when a restart mid-batch installs again, and must keep the rows.
+#           changes no group, as when a restart mid-batch installs again, and must keep the rows;
+#   pre194  before the votes and content shards: the votes and content groups unsharded, both
+#           committed (COMMITTED is then "groups"), emulated by their four shards applying the
+#           share, the last of each running its rollup, and their progress rows then replaced by
+#           the groups'; and the financial group.
 # The group that counted them is emulated by users_ops and that group applying the share, users_ops'
 # progress row then deleted. Then the install of the current sources must carry the batch over to
-# the current groups: users_ops having applied what the counting group had, and the unsharded users
-# group's share each shard's.
+# the current groups: users_ops having applied what the counting group had, and an unsharded
+# group's share each of its shards'.
 in_flight_under() {
-    local name="$1" db="$2" log="$3" shape="$4" committed="$5" block="$6" at batch_end half first rows expected
+    local name="$1" db="$2" log="$3" shape="$4" committed="$5" block="$6" at batch_end half first rows expected group
     q "$db" "
         SET ROLE haf_stats_owner;
         CREATE FUNCTION haf_stats_app.ci_fail_slot() RETURNS TRIGGER LANGUAGE plpgsql AS \$\$
@@ -673,6 +742,20 @@ in_flight_under() {
             expected+=",users_0:$first..$half:4,users_1:$first..$half:4,users_2:$first..$half:4,users_3:$first..$half:4,users_ops:$first..$half:-"
         fi
         ;;
+    pre194)
+        apply_share "$db" financial "$first" "$half" || return 1
+        expected="financial:$first..$half:-"
+        for group in votes_0 votes_1 votes_2 votes_3 content_0 content_1 content_2 content_3; do
+            apply_share "$db" "$group" "$first" "$half" || return 1
+            expected+=",$group:$first..$half:4"
+        done
+        q "$db" "SET ROLE haf_stats_owner;
+                 DELETE FROM haf_stats_app.processor_group_progress WHERE group_name ~ '^(votes|content)_[0-9]+\$';
+                 INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block)
+                 VALUES ('votes', $first, $half), ('content', $first, $half);" >/dev/null || return 1
+        # In progress_rows' order.
+        expected="$(tr , '\n' <<< "$expected" | LC_ALL=C sort | paste -sd, -)"
+        ;;
     pre190)
         [ "$committed" != users ] || count_ops || return 1
         q "$db" "SET ROLE haf_stats_owner; $old_groups_sql" >/dev/null || return 1
@@ -704,13 +787,14 @@ in_flight_under() {
 # the checksums.
 migrate_and_resume() {
     local name="$1" db="$2" log="$out/$1.log" t0=$SECONDS left
+    in_flight_under "$name" "$db" "$log" pre194 groups $((fail_block - 600000)) || return 1
     in_flight_under "$name" "$db" "$log" current users $((fail_block - 500000)) || return 1
     in_flight_under "$name" "$db" "$log" pre186 users $((fail_block - 400000)) || return 1
     in_flight_under "$name" "$db" "$log" pre186 none $((fail_block - 300000)) || return 1
     in_flight_under "$name" "$db" "$log" pre190 users $((fail_block - 200000)) || return 1
     in_flight_under "$name" "$db" "$log" pre190 none $((fail_block - 100000)) || return 1
     sync_to_stop "$db" "$log" 4 || { echo "$name: the sync resumed after the last migration failed:"; tail -40 "$log"; return 1; }
-    echo "$name: sync to $stop_block, with five batches carried over by an install: $((SECONDS - t0))s"
+    echo "$name: sync to $stop_block, with six batches carried over by an install: $((SECONDS - t0))s"
     check_dealing "$log" || return 1
     left="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.processor_group_progress")" || return 1
     [ "$left" = 0 ] || { echo "FAIL: $name: $left progress rows left after the resumed sync"; return 1; }

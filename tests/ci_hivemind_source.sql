@@ -418,7 +418,8 @@ $fn$;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_stats_range(
     _first_block INT,
     _last_block INT,
-    _hivemind BOOLEAN
+    _hivemind BOOLEAN,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
