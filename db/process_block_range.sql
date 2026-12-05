@@ -823,7 +823,12 @@ $$;
 --
 -- The slot step claims a slot for the range: it deletes the slot's marker rows, empties its four
 -- tables with TRUNCATE and marks the slot as the range's (stage 'slot'), so nothing is left for
--- autovacuum to reclaim; the tables leave autovacuum off. TRUNCATE gives the tables new files,
+-- autovacuum to reclaim; the tables leave autovacuum off. A slot is the range's only under the
+-- part count its slot step recorded (ops_parts): each part's sub-range follows from that count, so
+-- the parts of a slot staged under another count -- by an image before a change of
+-- shared_batch_ops_parts() -- cover other blocks than this image's parts of the same names. Such a
+-- slot is unclaimed: the slot step claims it again, and no later step reads or completes its parts
+-- (#195). TRUNCATE gives the tables new files,
 -- which costs the step a pass over shared_buffers at commit (#146), but the step runs beside the
 -- previous batch's groups, not before its own. The ops stage is then loaded in parts
 -- (shared_batch_ops_parts()): part k fills the k-th of as many consecutive block sub-ranges into
@@ -898,8 +903,9 @@ DROP TABLE IF EXISTS haf_stats_app.shared_batch_custom_json_ops;
 DROP FUNCTION IF EXISTS haf_stats_app.analyze_shared_batch_stage;
 
 -- Before #171 the ops stage was one step, and the stage CHECK admitted no slot or part rows; before
--- #172 it admitted the ops stage's parts only; before #182 it had no ops_source. The table holds
--- only what a crash may empty anyway, so it is recreated rather than altered.
+-- #172 it admitted the ops stage's parts only; before #182 it had no ops_source; before #195 no
+-- ops_parts, so its slots' part count is unknown and none is reused. The table holds only what a
+-- crash may empty anyway, so it is recreated rather than altered.
 DO $$
 BEGIN
     IF TO_REGCLASS('haf_stats_app.shared_batch_marker') IS NOT NULL AND (NOT EXISTS (
@@ -911,6 +917,11 @@ BEGIN
         SELECT FROM pg_attribute AS a
         WHERE a.attrelid = TO_REGCLASS('haf_stats_app.shared_batch_marker')
           AND a.attname = 'ops_source'
+          AND NOT a.attisdropped
+    ) OR NOT EXISTS (
+        SELECT FROM pg_attribute AS a
+        WHERE a.attrelid = TO_REGCLASS('haf_stats_app.shared_batch_marker')
+          AND a.attname = 'ops_parts'
           AND NOT a.attisdropped
     )) THEN
         DROP TABLE haf_stats_app.shared_batch_marker;
@@ -958,6 +969,9 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_marker (
     -- Where the ops parts copy the ops stage's rows from, on the slot's, the ops parts' and the ops
     -- stage's rows: hafd.operations ('own'), or HAF's operation stage. NULL for the others.
     ops_source TEXT CHECK (ops_source IN ('own', 'haf_stage')),
+    -- The slot's row's: shared_batch_ops_parts() when the slot step claimed the slot. NULL for the
+    -- others.
+    ops_parts INT,
     PRIMARY KEY (slot, stage)
 );
 
@@ -1481,6 +1495,9 @@ DECLARE
     -- HAF's staged operations of its sub-range, or NULL when it copies them from hafd.operations.
     _source TEXT;
     _haf_stage REGCLASS;
+    -- Whether the slot is the range's under _parts ("Shared batch staging"): a step finding it not
+    -- acts as on a slot with no stage of the range.
+    _claimed BOOLEAN;
 BEGIN
     SELECT s.stage, k INTO _stage, _part
     FROM unnest('ops_index'::TEXT || haf_stats_app.shared_batch_parted_stages()) AS s (stage)
@@ -1512,7 +1529,13 @@ BEGIN
         PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.shared_batch_marker'), hashtext(_step));
     END IF;
     _slot := haf_stats_app.shared_batch_slot(_first_block, _last_block);
-    IF EXISTS (
+    _claimed := EXISTS (
+        SELECT FROM haf_stats_app.shared_batch_marker AS m
+        WHERE m.slot = _slot AND m.stage = 'slot'
+          AND m.first_block = _first_block AND m.last_block = _last_block
+          AND m.ops_parts = _parts
+    );
+    IF _claimed AND EXISTS (
         SELECT FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.slot = _slot AND m.stage = _step
           AND m.first_block = _first_block AND m.last_block = _last_block
@@ -1532,8 +1555,8 @@ BEGIN
         -- Once for the batch, for its every step ("Shared batch staging").
         _source := CASE WHEN haf_stats_app.attach_haf_operation_stage(_first_block, _last_block) IS NULL
                         THEN 'own' ELSE 'haf_stage' END;
-        INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, ops_source)
-        VALUES (_slot, 'slot', _first_block, _last_block, _source);
+        INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block, ops_source, ops_parts)
+        VALUES (_slot, 'slot', _first_block, _last_block, _source, _parts);
         RETURN;
     END IF;
 
@@ -1542,7 +1565,7 @@ BEGIN
         -- the second finds the stage complete.
         PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.shared_batch_marker'), hashtext('ops'));
         _part_steps := ARRAY(SELECT 'ops_' || k FROM generate_series(0, _parts - 1) AS k);
-        IF EXISTS (
+        IF NOT _claimed OR EXISTS (
             SELECT FROM haf_stats_app.shared_batch_marker AS m
             WHERE m.slot = _slot AND m.stage = 'ops'
               AND m.first_block = _first_block AND m.last_block = _last_block
@@ -1576,7 +1599,8 @@ BEGIN
         SELECT m.ops_source INTO _source
         FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.slot = _slot AND m.stage = 'slot'
-          AND m.first_block = _first_block AND m.last_block = _last_block;
+          AND m.first_block = _first_block AND m.last_block = _last_block
+          AND _claimed;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'haf_stats: blocks %..% have no shared slot for the % staging step', _first_block, _last_block, _step;
         END IF;
@@ -1599,6 +1623,7 @@ BEGIN
         FROM haf_stats_app.shared_batch_marker AS m
         WHERE m.slot = _slot AND m.stage = 'ops_' || _part
           AND m.first_block = _first_block AND m.last_block = _last_block
+          AND _claimed
         FOR SHARE;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'haf_stats: blocks %..% have no shared ops part % for the % staging step', _first_block, _last_block, _part, _step;
