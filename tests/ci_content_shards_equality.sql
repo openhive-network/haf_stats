@@ -23,6 +23,17 @@
 -- and their own copies again under three content shards and two votes shards, content_shards() and
 -- votes_shards() redefined. Each must write what the unsharded processors write.
 --
+-- Three times more (#197), before the redefinition: each batch applied by
+-- process_processor_group for community_registry and every content and votes shard, one after
+-- another in this session, each call as its worker connection's transaction runs it, so that the
+-- rollups run where the parallel sync runs them: in whichever member of the group's handshake
+-- (last_shard_to_commit, the shards and sharded_groups()'s rollup_after) applies the batch last.
+-- Then the batch's own transaction (finish_block_range, app_status) and the next batch's run of the
+-- refreshes the groups deferred. With community_registry last, after every content shard, so that
+-- it, which runs no content processor, runs the content rollup; first; and between two content
+-- shards. Each batch must have exactly one content and one votes rollup, the content one in the
+-- member expected to come last, and each run write what the unsharded processors write.
+--
 -- One transaction, rolled back.
 \set ON_ERROR_STOP on
 
@@ -185,6 +196,67 @@ BEGIN
 END;
 $fn$;
 
+-- Each run_shard_rollup call, with the group (ci.group) whose transaction made it.
+CREATE TEMP TABLE ci_rollup_runs (grp TEXT, family TEXT NOT NULL, first_block INT NOT NULL, last_block INT NOT NULL)
+ON COMMIT DROP;
+ALTER FUNCTION haf_stats_app.run_shard_rollup(TEXT, INT, INT) RENAME TO ci_run_shard_rollup;
+CREATE FUNCTION haf_stats_app.run_shard_rollup(_family TEXT, _first_block INT, _last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $fn$
+BEGIN
+    INSERT INTO pg_temp.ci_rollup_runs VALUES (current_setting('ci.group', TRUE), _family, _first_block, _last_block);
+    PERFORM haf_stats_app.ci_run_shard_rollup(_family, _first_block, _last_block);
+END;
+$fn$;
+
+-- Every batch applied by process_processor_group for each of _groups in that order, then the
+-- batch's own transaction's work and the next batch's deferred refreshes, from empty tables; kept
+-- as _run. Raises unless each batch ran one votes and one content rollup, the latter in _rollup_by.
+CREATE FUNCTION pg_temp.ci_apply_groups(_run TEXT, _groups TEXT [], _rollup_by TEXT)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+    _b RECORD;
+    _group TEXT;
+    _wrong TEXT;
+BEGIN
+    PERFORM pg_temp.ci_empty();
+    -- The shared runs' staging: the groups here read their session's own copy.
+    DELETE FROM haf_stats_app.shared_batch_marker;
+    DELETE FROM ci_rollup_runs;
+    FOR _b IN SELECT * FROM ci_batches ORDER BY first_block LOOP
+        FOREACH _group IN ARRAY _groups LOOP
+            PERFORM set_config('ci.group', _group, TRUE);
+            PERFORM haf_stats_app.process_processor_group(_group, _b.first_block, _b.last_block);
+        END LOOP;
+        PERFORM set_config('ci.group', '', TRUE);
+        PERFORM haf_stats_app.finish_block_range(_b.first_block, _b.last_block);
+        UPDATE haf_stats_app.app_status SET last_processed_block = _b.last_block;
+        PERFORM haf_stats_app.prepare_rollup_refreshes(FALSE);
+    END LOOP;
+    UPDATE haf_stats_app.app_status SET last_processed_block = 0;
+
+    SELECT string_agg(format('%s of %s-%s: %s', f.family, b.first_block, b.last_block,
+                             COALESCE(r.runs, 'no rollup')), '; ' ORDER BY b.first_block, f.family)
+    INTO _wrong
+    FROM ci_batches AS b
+    CROSS JOIN (VALUES ('content', _rollup_by), ('votes', NULL)) AS f (family, by)
+    LEFT JOIN LATERAL (
+        SELECT string_agg(r.grp, ', ') AS runs, COUNT(*) AS n, bool_and(r.grp = f.by) AS by_expected
+        FROM ci_rollup_runs AS r
+        WHERE r.family = f.family AND r.first_block = b.first_block AND r.last_block = b.last_block
+    ) AS r ON TRUE
+    WHERE r.n <> 1 OR NOT COALESCE(r.by_expected, TRUE);
+    IF _wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'content shards: %: not one votes and one content rollup per batch, the content one by %: %',
+            _run, _rollup_by, _wrong;
+    END IF;
+    PERFORM pg_temp.ci_keep(_run);
+END;
+$fn$;
+
 -- Raises unless every table _run kept is the same as the unsharded run's, and no contribution is left.
 CREATE FUNCTION pg_temp.ci_compare(_run TEXT)
 RETURNS VOID
@@ -258,6 +330,19 @@ BEGIN
     PERFORM pg_temp.ci_keep('shared');
     PERFORM pg_temp.ci_compare('shared');
 
+    PERFORM pg_temp.ci_apply_groups('community_registry last',
+        ARRAY['votes_2', 'content_3', 'votes_0', 'content_1', 'content_0', 'votes_3', 'content_2', 'votes_1',
+              'community_registry'], 'community_registry');
+    PERFORM pg_temp.ci_compare('community_registry last');
+    PERFORM pg_temp.ci_apply_groups('community_registry first',
+        ARRAY['community_registry', 'content_1', 'votes_1', 'content_3', 'content_0', 'votes_0', 'votes_3',
+              'content_2', 'votes_2'], 'content_2');
+    PERFORM pg_temp.ci_compare('community_registry first');
+    PERFORM pg_temp.ci_apply_groups('community_registry between',
+        ARRAY['content_2', 'votes_3', 'content_0', 'community_registry', 'votes_0', 'content_3', 'votes_2',
+              'content_1', 'votes_1'], 'content_1');
+    PERFORM pg_temp.ci_compare('community_registry between');
+
     CREATE OR REPLACE FUNCTION haf_stats_app.content_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
     AS $f$ SELECT ARRAY['content_0', 'content_1', 'content_2']::TEXT [] $f$;
     CREATE OR REPLACE FUNCTION haf_stats_app.votes_shards() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
@@ -270,7 +355,7 @@ BEGIN
     PERFORM pg_temp.ci_keep('three and two');
     PERFORM pg_temp.ci_compare('three and two');
 
-    RAISE NOTICE 'content shards: % tables identical after the fixtures'' batches by four votes and four content shards and their rollups, on their own stages and on the shared ones, and by three content and two votes shards, as by the unsharded processors (% rows in comment_registry, % in account_community_daily, % in post_engagement_votes)',
+    RAISE NOTICE 'content shards: % tables identical after the fixtures'' batches by four votes and four content shards and their rollups, on their own stages and on the shared ones, through process_processor_group with community_registry last, first and between content shards, and by three content and two votes shards, as by the unsharded processors (% rows in comment_registry, % in account_community_daily, % in post_engagement_votes)',
         (SELECT COUNT(*) FROM ci_checksums WHERE run = 'sharded'),
         (SELECT rows FROM ci_checksums WHERE run = 'sharded' AND tbl = 'haf_stats_backend.comment_registry'),
         (SELECT rows FROM ci_checksums WHERE run = 'sharded' AND tbl = 'haf_stats_backend.account_community_daily'),
