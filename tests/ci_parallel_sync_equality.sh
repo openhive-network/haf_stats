@@ -71,7 +71,7 @@
 #             only once three more batches have committed past the first block whose day moves
 #             the retention window past the first block's month, so the retentions it held have
 #             rows to move, which they then move beside the batches after them.
-#   migrate   at parallelism 4, a batch left in flight six times, before FAIL_BLOCK, by a
+#   migrate   at parallelism 4, a batch left in flight seven times, before FAIL_BLOCK, by a
 #             failed staging of its slot, then applied in part by this install's groups, which
 #             an install of the same sources (a restart mid-batch) must pass with the progress
 #             rows kept, or as an install from before #186
@@ -81,10 +81,12 @@
 #             emulated by users_ops and it applying the share, users_ops' progress row deleted;
 #             or as an install from before the votes and content shards would have left it, the
 #             votes and content groups committed, emulated by their shards applying the share,
-#             their rollups with it, and their progress rows replaced by the groups'.
+#             their rollups with it, and their progress rows replaced by the groups'; or as an
+#             install from before the community_registry group (#196) would have left it, content_0
+#             committed with the community registry it then applied.
 #             Then the install of the sources must carry each batch over to the current groups
 #             (users_ops having applied what the counting group had, an unsharded group's share
-#             every shard's), and the sync resumes it. Its tables are compared but for the
+#             every shard's, community_registry what content_0 had), and the sync resumes it. Its tables are compared but for the
 #             rollups those installs refresh (install_rollups below).
 #
 # In every haf_stats_batch_phases line of the parallel, serial and migrate logs, no worker connection may
@@ -501,8 +503,8 @@ fail_and_resume() {
         || { echo "FAIL: $name: no progress row for $missing, which shared no connection with a failed group"; return 1; }
     staged="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker
                        WHERE first_block = $((at + 1)) AND last_block = $batch_end
-                         AND stage IN ('ops', 'authored_ops', 'exact_rc', 'custom_json_ops')")" || return 1
-    [ "$staged" = 4 ] || { echo "FAIL: $name: $staged of the failed batch's 4 shared stages committed"; return 1; }
+                         AND stage = ANY(haf_stats_app.shared_batch_group_stages())")" || return 1
+    [ "$staged" = 6 ] || { echo "FAIL: $name: $staged of the failed batch's 6 shared stages committed"; return 1; }
 
     q "$db" "SET ROLE haf_stats_owner; DROP TRIGGER ci_fail_network_once ON haf_stats_backend.network_op_daily;
              DROP FUNCTION haf_stats_app.ci_fail_network_once(); DROP SEQUENCE haf_stats_app.ci_fail_once;
@@ -674,6 +676,12 @@ old_groups_sql="CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups() RETU
                 AS \$\$ SELECT ARRAY['financial']::TEXT [] || haf_stats_app.users_shards() || ARRAY['votes', 'content']::TEXT []
                            || haf_stats_app.custom_json_shards() || ARRAY['network']::TEXT [] \$\$;"
 
+# The groups of an install from before community_registry (#196): content_0 applied it.
+pre196_groups_sql="CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups() RETURNS TEXT [] LANGUAGE sql IMMUTABLE
+                   AS \$\$ SELECT ARRAY['financial', 'users_ops']::TEXT [] || haf_stats_app.users_shards()
+                              || haf_stats_app.votes_shards() || haf_stats_app.content_shards()
+                              || haf_stats_app.custom_json_shards() || ARRAY['network']::TEXT [] \$\$;"
+
 # NAME DB LOG SHAPE COMMITTED BLOCK: the sync to the batch holding BLOCK, which a failed staging
 # leaves in flight with nothing applied; then that batch applied in part, to its middle block,
 # as an install of SHAPE left it, by the financial group, the network group (pre186) or the
@@ -687,6 +695,9 @@ old_groups_sql="CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups() RETU
 #           committed (COMMITTED is then "groups"), emulated by their four shards applying the
 #           share, the last of each running its rollup, and their progress rows then replaced by
 #           the groups'; and the financial group.
+#   pre196  before community_registry: content_0 committed (COMMITTED is then "content_0"), with
+#           the community registry it applied then, emulated by community_registry applying the
+#           share, its progress row then deleted; and the financial group.
 # The group that counted them is emulated by users_ops and that group applying the share, users_ops'
 # progress row then deleted. Then the install of the current sources must carry the batch over to
 # the current groups: users_ops having applied what the counting group had, and an unsharded
@@ -756,6 +767,13 @@ in_flight_under() {
         # In progress_rows' order.
         expected="$(tr , '\n' <<< "$expected" | LC_ALL=C sort | paste -sd, -)"
         ;;
+    pre196)
+        q "$db" "SET ROLE haf_stats_owner; SELECT haf_stats_app.process_processor_group('community_registry', $first, $half);
+                 DELETE FROM haf_stats_app.processor_group_progress WHERE group_name = 'community_registry';
+                 $pre196_groups_sql" >/dev/null || return 1
+        apply_share "$db" financial "$first" "$half" && apply_share "$db" content_0 "$first" "$half" || return 1
+        expected="community_registry:$first..$half:-,content_0:$first..$half:4,financial:$first..$half:-"
+        ;;
     pre190)
         [ "$committed" != users ] || count_ops || return 1
         q "$db" "SET ROLE haf_stats_owner; $old_groups_sql" >/dev/null || return 1
@@ -787,6 +805,7 @@ in_flight_under() {
 # the checksums.
 migrate_and_resume() {
     local name="$1" db="$2" log="$out/$1.log" t0=$SECONDS left
+    in_flight_under "$name" "$db" "$log" pre196 content_0 $((fail_block - 700000)) || return 1
     in_flight_under "$name" "$db" "$log" pre194 groups $((fail_block - 600000)) || return 1
     in_flight_under "$name" "$db" "$log" current users $((fail_block - 500000)) || return 1
     in_flight_under "$name" "$db" "$log" pre186 users $((fail_block - 400000)) || return 1
@@ -794,7 +813,7 @@ migrate_and_resume() {
     in_flight_under "$name" "$db" "$log" pre190 users $((fail_block - 200000)) || return 1
     in_flight_under "$name" "$db" "$log" pre190 none $((fail_block - 100000)) || return 1
     sync_to_stop "$db" "$log" 4 || { echo "$name: the sync resumed after the last migration failed:"; tail -40 "$log"; return 1; }
-    echo "$name: sync to $stop_block, with six batches carried over by an install: $((SECONDS - t0))s"
+    echo "$name: sync to $stop_block, with seven batches carried over by an install: $((SECONDS - t0))s"
     check_dealing "$log" || return 1
     left="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.processor_group_progress")" || return 1
     [ "$left" = 0 ] || { echo "FAIL: $name: $left progress rows left after the resumed sync"; return 1; }

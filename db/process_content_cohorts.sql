@@ -197,27 +197,27 @@ BEGIN
     --
     -- DISTINCT ON keeps the lowest op id per author within the batch; ON CONFLICT
     -- DO NOTHING keeps the earliest across all forward-processed batches. Reads the
-    -- batch's staged comment ops (prepare_batch_ops, db/process_block_range.sql), the
-    -- same rows process_content_stats classifies.
-    PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[1]);
+    -- batch's content ops (prepare_batch_content_ops, db/process_content_stats.sql), the
+    -- same rows process_content_stats classifies, with their authors' account ids.
+    PERFORM haf_stats_app.prepare_batch_content_ops(_first_block, _last_block);
     WITH first_posts AS MATERIALIZED (
-        SELECT DISTINCT ON (ov.body_value ->> 'author')
-            ov.body_value ->> 'author' AS author,
-            ov.op_time                 AS first_post_at
-        FROM haf_stats_batch_ops ov
-        WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
-          AND ov.body_value ->> 'parent_author' = ''
-        ORDER BY ov.body_value ->> 'author', ov.op_id
+        SELECT DISTINCT ON (c.author_id)
+            c.author_id,
+            c.op_time AS first_post_at
+        FROM haf_stats_batch_comment_ops c
+        WHERE c.op_type_id = 1   -- hive::protocol::comment_operation
+          AND c.parent_author = ''
+          AND c.author_id IS NOT NULL
+          AND (_shard IS NULL OR c.author_id % _shards = _shard)
+        ORDER BY c.author_id, c.op_id
     )
     INSERT INTO haf_stats_backend.author_cohort_members
         (account_id, cohort_month, first_post_at)
     SELECT
-        a.id,
+        fp.author_id,
         DATE_TRUNC('month', fp.first_post_at)::DATE,
         fp.first_post_at
     FROM first_posts fp
-    JOIN hafd.accounts a ON a.name = fp.author
-    WHERE _shard IS NULL OR a.id % _shards = _shard
     ON CONFLICT (account_id) DO NOTHING;
 
     -- Step 2: Set retention flags from the canonical created-content author set.

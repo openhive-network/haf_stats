@@ -492,6 +492,21 @@ CREATE TABLE IF NOT EXISTS haf_stats_app.content_shard_removed (
     PRIMARY KEY (author_id, permlink)
 );
 
+-- The key vote_shard_of reduces modulo the number of shards: hashtext of the name, made
+-- non-negative; NULL for no name. Staged with each vote and comment op (fill_batch_content_ops), so
+-- a shard compares it rather than hash every name of the batch.
+DROP FUNCTION IF EXISTS haf_stats_app.vote_shard_key;
+CREATE OR REPLACE FUNCTION haf_stats_app.vote_shard_key(
+    _name TEXT
+)
+RETURNS INT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT hashtext(_name) & 2147483647;
+$$;
+
 -- The votes shard, of _shards, of the account named _name. hashtext of the name, as a vote op
 -- names its accounts (votes_shards(), db/process_block_range.sql). A vote that names no voter
 -- still counts in the daily counters, as the unsharded statement counts it: in shard 0.
@@ -505,7 +520,7 @@ LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
 AS $$
-    SELECT COALESCE((hashtext(_name) & 2147483647) % _shards, 0);
+    SELECT COALESCE(haf_stats_app.vote_shard_key(_name) % _shards, 0);
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -790,16 +805,23 @@ $$;
 --
 -- Created on both sources -- left empty on the internal one -- because the processors' single
 -- statement names it either way. ON COMMIT DROP, like the other per-batch stages.
+--
+-- _shard, when given, is a content shard (content_shards(), db/process_block_range.sql): only the
+-- creations of its authors, so a shard joins only its own posts' permlinks, parents and
+-- communities rather than the whole batch's.
 DROP FUNCTION IF EXISTS haf_stats_app.prepare_batch_creations;
 CREATE OR REPLACE FUNCTION haf_stats_app.prepare_batch_creations(
     _first_block INT,
     _last_block INT,
-    _hivemind BOOLEAN
+    _hivemind BOOLEAN,
+    _shard INT DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
 SET jit = OFF
 AS $$
+DECLARE
+    _shards CONSTANT INT := cardinality(haf_stats_app.content_shards());
 BEGIN
     IF TO_REGCLASS('pg_temp.haf_stats_batch_creations') IS NULL THEN
         CREATE TEMP TABLE haf_stats_batch_creations (
@@ -843,9 +865,173 @@ BEGIN
     LEFT JOIN hivemind_app.hive_communities AS hc ON hc.id = hp.community_id
     WHERE hp.block_num_created BETWEEN _first_block AND _last_block
       -- Row 0 is hivemind's placeholder parent of every root post, not a creation.
-      AND hp.id > 0;
+      AND hp.id > 0
+      AND (_shard IS NULL OR a.id % _shards = _shard);
 
     ANALYZE haf_stats_batch_creations;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Content ops: the batch's comment and vote ops, decoded once
+--
+-- The content and votes processor groups are split into shards, each applying the batch to its
+-- own accounts (content_shards(), votes_shards(), db/process_block_range.sql). Read from the
+-- staged ops, every shard would decode every comment and vote op's body -- a comment's carries
+-- its text, so reading one field of it reads the whole body -- and resolve every comment author
+-- before it could tell its own ops apart: work that does not divide by the number of shards
+-- (#196). So the fields the processors read are decoded here once per batch, with each comment
+-- or delete author's account id (the content shard key) and each name's vote_shard_key (the votes
+-- shard key), and a shard only compares keys:
+--   haf_stats_batch_comment_ops  comment (1), delete_comment (17) and ineffective_delete_comment
+--                                (73) ops: process_content_stats, process_content_cohorts, and
+--                                the root posts process_content_votes reads
+--   haf_stats_batch_vote_ops     vote (0) ops: process_content_votes
+-- Every row of the staged ops of those types, a name the body lacks as NULL, as ->> reads it; an
+-- author no account has gets a NULL author_id, which the processors leave out, as their join to
+-- the accounts did. Loaded with the batch's shared staging too (stage_shared_batch: the
+-- authored_ops parts load the content ops' parts), and otherwise by prepare_batch_content_ops.
+-- ---------------------------------------------------------------------------
+
+-- Loads the content ops of whatever haf_stats_batch_ops names -- the batch's staged ops, or an
+-- authored_ops part's view of its sub-range of the shared ops table -- into whatever
+-- haf_stats_batch_comment_ops and haf_stats_batch_vote_ops name. Returns the number of rows loaded.
+DROP FUNCTION IF EXISTS haf_stats_app.fill_batch_content_ops;
+CREATE OR REPLACE FUNCTION haf_stats_app.fill_batch_content_ops()
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _comments BIGINT;
+    _votes BIGINT;
+BEGIN
+    -- One scan of the staged ops for both tables: in the shared staging's part it reads every ops
+    -- part loaded so far, not only its own (stage_shared_batch). One accounts lookup per author,
+    -- not per op: the scalar subquery is an index probe, which a misestimated join could turn into
+    -- a scan of every account.
+    WITH ops AS MATERIALIZED (
+        SELECT
+            ov.op_id,
+            ov.op_type_id,
+            ov.block_num,
+            ov.op_time,
+            ov.day,
+            ov.body_value ->> 'author'      AS author,
+            ov.body_value ->> 'permlink'    AS permlink,
+            CASE WHEN ov.op_type_id = 1 THEN ov.body_value ->> 'parent_author' END   AS parent_author,
+            CASE WHEN ov.op_type_id = 1 THEN ov.body_value ->> 'parent_permlink' END AS parent_permlink,
+            CASE WHEN ov.op_type_id = 0 THEN ov.body_value ->> 'voter' END           AS voter,
+            CASE WHEN ov.op_type_id = 0 THEN (ov.body_value ->> 'weight')::INT END   AS weight
+        FROM haf_stats_batch_ops ov
+        -- vote, comment, delete_comment, ineffective_delete_comment
+        WHERE ov.op_type_id IN (0, 1, 17, 73)
+    ),
+    votes AS (
+        INSERT INTO haf_stats_batch_vote_ops
+            (op_id, block_num, day, voter, author, permlink, weight, voter_key, author_key)
+        SELECT
+            o.op_id,
+            o.block_num,
+            o.day,
+            o.voter,
+            o.author,
+            o.permlink,
+            o.weight,
+            haf_stats_app.vote_shard_key(o.voter),
+            haf_stats_app.vote_shard_key(o.author)
+        FROM ops o
+        WHERE o.op_type_id = 0
+        RETURNING 1
+    ),
+    author_ids AS MATERIALIZED (
+        SELECT k.author, (SELECT a.id FROM hafd.accounts a WHERE a.name = k.author) AS author_id
+        FROM (SELECT DISTINCT o.author FROM ops o WHERE o.op_type_id <> 0 AND o.author IS NOT NULL) k
+    ),
+    comments AS (
+        INSERT INTO haf_stats_batch_comment_ops
+            (op_id, op_type_id, block_num, op_time, day, author, permlink, parent_author, parent_permlink,
+             author_id, author_key)
+        SELECT
+            o.op_id,
+            o.op_type_id,
+            o.block_num,
+            o.op_time,
+            o.day,
+            o.author,
+            o.permlink,
+            o.parent_author,
+            o.parent_permlink,
+            ai.author_id,
+            haf_stats_app.vote_shard_key(o.author)
+        FROM ops o
+        LEFT JOIN author_ids ai ON ai.author = o.author
+        WHERE o.op_type_id <> 0
+        RETURNING 1
+    )
+    SELECT (SELECT COUNT(*) FROM votes), (SELECT COUNT(*) FROM comments) INTO _votes, _comments;
+
+    RETURN _comments + _votes;
+END;
+$$;
+
+-- The batch's content ops of _first_block.._last_block (see "Content ops" above), staged once
+-- per batch: a no-op when the session has them, from its own staging or attached from the shared
+-- one (attach_shared_batch_stage). ON COMMIT DROP, like the other per-batch stages.
+DROP FUNCTION IF EXISTS haf_stats_app.prepare_batch_content_ops;
+CREATE OR REPLACE FUNCTION haf_stats_app.prepare_batch_content_ops(
+    _first_block INT,
+    _last_block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SET jit = OFF
+AS $$
+DECLARE
+    _range_key TEXT := _first_block::TEXT || ':' || _last_block::TEXT;
+BEGIN
+    IF current_setting('haf_stats.batch_comment_ops_range', TRUE) = _range_key
+       AND current_setting('haf_stats.batch_vote_ops_range', TRUE) = _range_key
+       AND TO_REGCLASS('pg_temp.haf_stats_batch_comment_ops') IS NOT NULL
+       AND TO_REGCLASS('pg_temp.haf_stats_batch_vote_ops') IS NOT NULL THEN
+        RETURN;
+    END IF;
+
+    PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[0, 1, 17, 73]);
+
+    CREATE TEMP TABLE IF NOT EXISTS haf_stats_batch_comment_ops (
+        op_id BIGINT NOT NULL,
+        op_type_id SMALLINT NOT NULL,
+        block_num INT NOT NULL,
+        op_time TIMESTAMP NOT NULL,
+        day DATE NOT NULL,
+        author TEXT,
+        permlink TEXT,
+        -- Of a comment op only.
+        parent_author TEXT,
+        parent_permlink TEXT,
+        author_id INT,
+        author_key INT
+    ) ON COMMIT DROP;
+    CREATE TEMP TABLE IF NOT EXISTS haf_stats_batch_vote_ops (
+        op_id BIGINT NOT NULL,
+        block_num INT NOT NULL,
+        day DATE NOT NULL,
+        voter TEXT,
+        author TEXT,
+        permlink TEXT,
+        weight INT,
+        voter_key INT,
+        author_key INT
+    ) ON COMMIT DROP;
+    TRUNCATE haf_stats_batch_comment_ops, haf_stats_batch_vote_ops;
+
+    PERFORM haf_stats_app.fill_batch_content_ops();
+
+    ANALYZE haf_stats_batch_comment_ops;
+    ANALYZE haf_stats_batch_vote_ops;
+    PERFORM set_config('haf_stats.batch_comment_ops_range', _range_key, TRUE);
+    PERFORM set_config('haf_stats.batch_vote_ops_range', _range_key, TRUE);
 END;
 $$;
 
@@ -1982,8 +2168,8 @@ DECLARE
     _contributor CONSTANT SMALLINT := COALESCE(_shard, 0);
 BEGIN
 
-PERFORM haf_stats_app.prepare_batch_ops(_first_block, _last_block, ARRAY[1, 17, 73]);
-PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, _hivemind);
+PERFORM haf_stats_app.prepare_batch_content_ops(_first_block, _last_block);
+PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, _hivemind, _shard);
 
 -- Comment ops: ONE statement over the batch's staged ops, each table written once.
 --   comment_registry      — live-comment set, the create-vs-edit decision state
@@ -1996,41 +2182,44 @@ PERFORM haf_stats_app.prepare_batch_creations(_first_block, _last_block, _hivemi
 --                           communities of the deleted ones (content_shard_creations,
 --                           content_shard_removed) for resolve_community_batch()
 -- A comment's create-or-edit decision reads only its own comment_registry row and its own ops, so
--- a shard decides its authors' comments as the whole batch would.
+-- a shard decides its authors' comments as the whole batch would. The ops are the batch's content
+-- ops (prepare_batch_content_ops), decoded and their authors resolved once per batch: a shard
+-- reads only its authors' rows by their account id.
 WITH comment_ops AS MATERIALIZED (
     SELECT
-        ov.op_id                            AS id,
-        ov.body_value ->> 'author'          AS author,
-        ov.body_value ->> 'permlink'        AS permlink,
-        ov.body_value ->> 'parent_author'   AS parent_author,
-        ov.body_value ->> 'parent_permlink' AS parent_permlink,
-        ov.day,
-        ov.block_num
-    FROM haf_stats_batch_ops ov
-    WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
+        c.op_id AS id,
+        c.author,
+        c.author_id,
+        c.permlink,
+        c.parent_author,
+        c.parent_permlink,
+        c.day,
+        c.block_num
+    FROM haf_stats_batch_comment_ops c
+    WHERE c.op_type_id = 1   -- hive::protocol::comment_operation
+      AND c.author_id IS NOT NULL
+      AND (_shard IS NULL OR c.author_id % _shards = _shard)
 ),
 -- delete_comment ops (17) interleaved with ineffective_delete_comment vops (73).
 -- The vop is emitted while the failed delete applies, so its id is the very next
 -- event for that comment; a delete immediately followed by its vop did nothing.
 delete_events AS (
     SELECT
-        ov.body_value ->> 'author'   AS author,
-        ov.body_value ->> 'permlink' AS permlink,
-        ov.op_id                     AS id,
-        ov.op_type_id = 73           AS is_vop
-    FROM haf_stats_batch_ops ov
-    WHERE ov.op_type_id IN (17, 73)
+        c.author,
+        c.author_id,
+        c.permlink,
+        c.op_id            AS id,
+        c.op_type_id = 73  AS is_vop
+    FROM haf_stats_batch_comment_ops c
+    WHERE c.op_type_id IN (17, 73)
+      AND c.author_id IS NOT NULL
+      AND (_shard IS NULL OR c.author_id % _shards = _shard)
 ),
--- One accounts resolution per author, not per op or comment: the authors this call applies.
+-- The authors this call applies, each with its account id.
 authors AS MATERIALIZED (
-    SELECT k.author, a.id AS author_id
-    FROM (
-        SELECT author FROM comment_ops
-        UNION
-        SELECT author FROM delete_events
-    ) k
-    JOIN hafd.accounts a ON a.name = k.author
-    WHERE _shard IS NULL OR a.id % _shards = _shard
+    SELECT author, author_id FROM comment_ops
+    UNION
+    SELECT author, author_id FROM delete_events
 ),
 effective_deletes AS (
     SELECT author, permlink, id
@@ -2042,7 +2231,6 @@ effective_deletes AS (
             is_vop,
             LEAD(is_vop) OVER (PARTITION BY author, permlink ORDER BY id) AS next_is_vop
         FROM delete_events
-        WHERE author IN (SELECT au.author FROM authors au)
     ) d
     WHERE NOT is_vop AND next_is_vop IS DISTINCT FROM TRUE
 ),
@@ -2065,7 +2253,6 @@ seq AS (
     FROM (
         SELECT id, author, permlink, parent_author, parent_permlink, day, block_num, TRUE AS is_comment
         FROM comment_ops
-        WHERE author IN (SELECT au.author FROM authors au)
         UNION ALL
         SELECT id, author, permlink, NULL, NULL, NULL, NULL, FALSE
         FROM effective_deletes
@@ -2227,7 +2414,6 @@ shard_days AS (
         SELECT day, 0, 0, COUNT(*), FALSE
         FROM comment_ops
         WHERE _hivemind
-          AND author IN (SELECT au.author FROM authors au)
         GROUP BY day
         UNION ALL
         SELECT day, 0, 0, -COUNT(*), FALSE
@@ -2287,8 +2473,8 @@ $$;
 -- batch _first_block.._last_block, once every shard has applied it, and the content rollups'
 -- refreshes: process_content_stats with no shard runs it itself, and the content processor group
 -- once its last shard has applied the batch (run_shard_rollup, db/process_block_range.sql). It
--- reads community_registry with the batch's communities in it, which the group's first shard, or
--- a direct caller, applies before.
+-- reads community_registry with the batch's communities in it, which the community_registry
+-- processor group, or a direct caller, applies before.
 DROP FUNCTION IF EXISTS haf_stats_app.process_content_rollup;
 CREATE OR REPLACE FUNCTION haf_stats_app.process_content_rollup(
     _first_block INT,
@@ -2518,27 +2704,24 @@ DECLARE
 BEGIN
 
 PERFORM haf_stats_app.refuse_content_reprocess('process_content_votes', _first_block, _last_block);
-PERFORM haf_stats_app.prepare_batch_ops(COALESCE(_batch_first, _first_block), _last_block, ARRAY[0, 1]);
+-- The batch's content ops (prepare_batch_content_ops), decoded and shard-keyed once per batch: a
+-- shard compares each vote's staged keys, as vote_shard_of reduces them.
+PERFORM haf_stats_app.prepare_batch_content_ops(COALESCE(_batch_first, _first_block), _last_block);
 
 WITH vote_ops AS MATERIALIZED (
     SELECT *
     FROM (
         SELECT
-            v.*,
-            _shard IS NULL OR haf_stats_app.vote_shard_of(v.voter, _shards) = _shard  AS voter_here,
-            _shard IS NULL OR haf_stats_app.vote_shard_of(v.author, _shards) = _shard AS author_here
-        FROM (
-            SELECT
-                ov.body_value ->> 'voter'                                  AS voter,
-                ov.body_value ->> 'author'                                 AS author,
-                ov.body_value ->> 'permlink'                               AS permlink,
-                (ov.body_value ->> 'weight')::INT                          AS weight,
-                (ov.body_value ->> 'voter') = (ov.body_value ->> 'author') AS is_self,
-                ov.day
-            FROM haf_stats_batch_ops ov
-            WHERE ov.op_type_id = 0   -- hive::protocol::vote_operation
-              AND ov.block_num >= _first_block
-        ) v
+            v.voter,
+            v.author,
+            v.permlink,
+            v.weight,
+            v.voter = v.author                                                      AS is_self,
+            v.day,
+            _shard IS NULL OR COALESCE(v.voter_key % _shards, 0) = _shard  AS voter_here,
+            _shard IS NULL OR COALESCE(v.author_key % _shards, 0) = _shard AS author_here
+        FROM haf_stats_batch_vote_ops v
+        WHERE v.block_num >= _first_block
     ) f
     WHERE f.voter_here OR f.author_here
 ),
@@ -2562,18 +2745,11 @@ batch_roots AS (
         r.author,
         r.permlink,
         r.day
-    FROM (
-        SELECT
-            ov.body_value ->> 'author'   AS author,
-            ov.body_value ->> 'permlink' AS permlink,
-            ov.day,
-            ov.op_id
-        FROM haf_stats_batch_ops ov
-        WHERE ov.op_type_id = 1   -- hive::protocol::comment_operation
-          AND ov.body_value ->> 'parent_author' = ''
-          AND NOT _hivemind
-    ) r
-    WHERE _shard IS NULL OR haf_stats_app.vote_shard_of(r.author, _shards) = _shard
+    FROM haf_stats_batch_comment_ops r
+    WHERE r.op_type_id = 1   -- hive::protocol::comment_operation
+      AND r.parent_author = ''
+      AND NOT _hivemind
+      AND (_shard IS NULL OR COALESCE(r.author_key % _shards, 0) = _shard)
     ORDER BY r.author, r.permlink, r.op_id
 ),
 voted_posts AS (

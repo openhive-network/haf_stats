@@ -238,10 +238,14 @@ BEGIN
 
     PERFORM haf_stats_app.prepare_batch_ops(_first, _last);
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot) INTO _staged;
-    -- prepare_batch_ops' rows, with the bodies the shared stage keeps.
+    -- prepare_batch_ops' rows, with the bodies the shared stage keeps: of a comment op only the
+    -- fields its readers parse.
     CREATE TEMP TABLE ci173_expected_ops ON COMMIT DROP AS
     SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day,
-           CASE WHEN op_type_id <> 18 THEN body_value END::TEXT AS body_value, op_bytes, custom_json_type_id
+           CASE WHEN op_type_id = 1 THEN jsonb_build_object(
+                    'author', body_value -> 'author', 'permlink', body_value -> 'permlink',
+                    'parent_author', body_value -> 'parent_author', 'parent_permlink', body_value -> 'parent_permlink')
+                WHEN op_type_id <> 18 THEN body_value END::TEXT AS body_value, op_bytes, custom_json_type_id
     FROM haf_stats_batch_ops;
     EXECUTE format($q$
         SELECT count(*) FROM (

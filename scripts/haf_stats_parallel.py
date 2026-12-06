@@ -67,7 +67,8 @@ Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer,
 dense blocks from about 57M on, the next staging is split instead: the first level's steps (the
 slot) at once, then the chains of haf_stats_app.shared_batch_stage_chains() at once, each a round
 trip per level -- ops part k, then the ops stage's index step k and the parts k of authored_ops
-and exact_rc, which read only ops part k's blocks -- and each step of a chain's level on a worker
+(which loads the content ops' part k too, #196) and exact_rc, which read only ops part k's
+blocks -- and each step of a chain's level on a worker
 connection of its own. A chain does not wait for the other chains' ops parts, so the staging takes
 about its slowest chain, not the slowest ops part plus the slowest part after it (#177). The ops
 stage's index and ANALYZE, which only the groups need, are the work of the one index step that
@@ -655,12 +656,14 @@ _SHARD_SUFFIX = re.compile(r"_\d+$")
 
 # Seconds per 10k-block batch past 55M on steem-20 of each group (#186), all of a sharded group's
 # shards together, and of one this does not name. votes and content are their mean over three
-# batches at 62.7M, as one group each.
+# batches at 62.7M, as one group each; community_registry, then part of content, an estimate: it
+# parses only the batch's community custom_json ops.
 _FIRST_BATCH_SECONDS: dict[str, float] = {
     "financial": 1.7,
     "users_ops": 0.3,
     "users": 5.0,
     "votes": 3.6,
+    "community_registry": 0.1,
     "content": 4.7,
     "custom_json": 6.4,
     "network": 1.6,
