@@ -14,6 +14,8 @@
 -- sub-ranges (the authored_ops_<k> and exact_rc_<k> steps, #172) from the parted ops table, against
 -- prepare_batch_authored_ops, prepare_batch_exact_rc and prepare_batch_custom_json_ops: every staged
 -- row must be the same, as a multiset, and each stage is complete only once its last part is in.
+-- Likewise the comment_ops and vote_ops stages the authored_ops parts load (#196), against
+-- prepare_batch_content_ops.
 -- Over four ranges, written for shared_batch_ops_parts()'s eight parts:
 --
 --   UNEVEN       6630-6644, the parts of 1, 2, 2, 2, 2, 2, 2 and 2 blocks above, each with a
@@ -245,10 +247,14 @@ BEGIN
     EXECUTE format('CREATE TEMP TABLE ci_shared_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_ops_' || _slot);
     PERFORM haf_stats_app.prepare_batch_ops(6630, 6644);
     -- prepare_batch_ops' rows, with no body for the custom_json ops but the community one: every
-    -- other fixture type is one a processor reads the body of.
+    -- other fixture type is one a processor reads the body of. A comment op keeps only the fields
+    -- its readers parse.
     CREATE TEMP TABLE ci_expected_ops AS
     SELECT op_id, block_num, trx_in_block, op_type_id, op_time, day,
-           CASE WHEN op_type_id <> 18 OR body_value ->> 'id' = 'community' THEN body_value END::TEXT AS body_value,
+           CASE WHEN op_type_id = 1 THEN jsonb_build_object(
+                    'author', body_value -> 'author', 'permlink', body_value -> 'permlink',
+                    'parent_author', body_value -> 'parent_author', 'parent_permlink', body_value -> 'parent_permlink')
+                WHEN op_type_id <> 18 OR body_value ->> 'id' = 'community' THEN body_value END::TEXT AS body_value,
            op_bytes, custom_json_type_id
     FROM haf_stats_batch_ops;
 
@@ -309,7 +315,9 @@ BEGIN
     -- The previous range's session-local tables; the steps stage through views of the same names.
     DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops, pg_temp.haf_stats_batch_authored_ops,
         pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops,
-        pg_temp.ci_shared_authored_ops, pg_temp.ci_shared_exact_rc, pg_temp.ci_shared_custom_json_ops;
+        pg_temp.haf_stats_batch_comment_ops, pg_temp.haf_stats_batch_vote_ops,
+        pg_temp.ci_shared_authored_ops, pg_temp.ci_shared_exact_rc, pg_temp.ci_shared_custom_json_ops,
+        pg_temp.ci_shared_comment_ops, pg_temp.ci_shared_vote_ops;
 
     PERFORM haf_stats_app.stage_shared_batch('slot', _first, _last);
     SELECT m.slot INTO _slot FROM haf_stats_app.shared_batch_marker AS m
@@ -319,7 +327,7 @@ BEGIN
         FOREACH _part IN ARRAY _order LOOP
             IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
                        WHERE m.first_block = _first AND m.last_block = _last
-                         AND m.stage IN ('ops', 'authored_ops', 'exact_rc', 'custom_json_ops')) THEN
+                         AND m.stage = ANY(haf_stats_app.shared_batch_group_stages())) THEN
                 RAISE EXCEPTION 'FAIL: %-%: a stage was marked complete before chain % was staged', _first, _last, _part;
             END IF;
             PERFORM haf_stats_app.stage_shared_batch('ops_' || _part, _first, _last);
@@ -346,7 +354,9 @@ BEGIN
             FOREACH _part IN ARRAY _order LOOP
                 IF EXISTS (SELECT FROM haf_stats_app.shared_batch_marker AS m
                            WHERE m.first_block = _first AND m.last_block = _last
-                             AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END)) THEN
+                             AND m.stage IN (_stage, CASE WHEN _stage = 'exact_rc' THEN 'custom_json_ops' END,
+                                             CASE WHEN _stage = 'authored_ops' THEN 'comment_ops' END,
+                                             CASE WHEN _stage = 'authored_ops' THEN 'vote_ops' END)) THEN
                     RAISE EXCEPTION 'FAIL: %-%: the % stage was marked complete before part % was staged', _first, _last, _stage, _part;
                 END IF;
                 PERFORM haf_stats_app.stage_shared_batch(_stage || '_' || _part, _first, _last);
@@ -360,8 +370,11 @@ BEGIN
     EXECUTE format('CREATE TEMP TABLE ci_shared_authored_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
     EXECUTE format('CREATE TEMP TABLE ci_shared_exact_rc AS SELECT * FROM haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
     EXECUTE format('CREATE TEMP TABLE ci_shared_custom_json_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_custom_json_ops_' || _slot);
+    EXECUTE format('CREATE TEMP TABLE ci_shared_comment_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_comment_ops_' || _slot);
+    EXECUTE format('CREATE TEMP TABLE ci_shared_vote_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_vote_ops_' || _slot);
     PERFORM haf_stats_app.prepare_batch_authored_ops(_first, _last);
     PERFORM haf_stats_app.prepare_batch_custom_json_ops(_first, _last);
+    PERFORM haf_stats_app.prepare_batch_content_ops(_first, _last);
 
     SELECT count(*) INTO _n FROM (
         (SELECT * FROM ci_shared_authored_ops EXCEPT ALL SELECT * FROM haf_stats_batch_authored_ops)
@@ -391,6 +404,22 @@ BEGIN
     SELECT count(*) INTO _rows FROM ci_shared_custom_json_ops;
     IF _n <> 0 THEN
         RAISE EXCEPTION 'FAIL: %-%: the parted custom_json_ops stage (% rows) differs from prepare_batch_custom_json_ops in % rows', _first, _last, _rows, _n;
+    END IF;
+
+    SELECT (SELECT count(*) FROM (
+                (SELECT * FROM ci_shared_comment_ops EXCEPT ALL SELECT * FROM haf_stats_batch_comment_ops)
+                UNION ALL
+                (SELECT * FROM haf_stats_batch_comment_ops EXCEPT ALL SELECT * FROM ci_shared_comment_ops)
+            ) AS d)
+         + (SELECT count(*) FROM (
+                (SELECT * FROM ci_shared_vote_ops EXCEPT ALL SELECT * FROM haf_stats_batch_vote_ops)
+                UNION ALL
+                (SELECT * FROM haf_stats_batch_vote_ops EXCEPT ALL SELECT * FROM ci_shared_vote_ops)
+            ) AS d)
+    INTO _n;
+    SELECT (SELECT count(*) FROM ci_shared_comment_ops) + (SELECT count(*) FROM ci_shared_vote_ops) INTO _rows;
+    IF _n <> 0 THEN
+        RAISE EXCEPTION 'FAIL: %-%: the parted comment_ops and vote_ops stages (% rows) differ from prepare_batch_content_ops in % rows', _first, _last, _rows, _n;
     END IF;
 
     -- Each part's sub-range, as stage_shared_batch splits the range.
@@ -483,7 +512,8 @@ DECLARE
     _step TEXT;
 BEGIN
     DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops, pg_temp.haf_stats_batch_authored_ops,
-        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops;
+        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops,
+        pg_temp.haf_stats_batch_comment_ops, pg_temp.haf_stats_batch_vote_ops;
     FOR _step IN
         SELECT s.step
         FROM jsonb_array_elements(haf_stats_app.shared_batch_stage_levels()) WITH ORDINALITY AS l (level, n)
@@ -505,7 +535,7 @@ DECLARE
     _line TEXT;
     _all TEXT := '';
 BEGIN
-    FOREACH _stage IN ARRAY ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops'] LOOP
+    FOREACH _stage IN ARRAY haf_stats_app.shared_batch_group_stages() LOOP
         EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(t::TEXT) AS h FROM haf_stats_app.%I AS t) AS r',
                        _stage, format('shared_batch_%s_%s', _stage, _slot)) INTO _line;
         _all := _all || _line || E'\n';
@@ -542,6 +572,8 @@ BEGIN
     UPDATE haf_stats_app.shared_batch_marker SET ops_parts = _old WHERE stage = 'slot';
     EXECUTE format('DROP INDEX haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx');
     EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_authored_ops_' || _slot, hafd.operation_id(6637, 0));
+    EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_comment_ops_' || _slot, hafd.operation_id(6637, 0));
+    EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_vote_ops_' || _slot, hafd.operation_id(6637, 0));
     EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_exact_rc_' || _slot, hafd.operation_id(6633, 0));
     EXECUTE format('DELETE FROM haf_stats_app.%I WHERE op_id >= %s', 'shared_batch_custom_json_ops_' || _slot, hafd.operation_id(6633, 0));
 
@@ -636,7 +668,7 @@ BEGIN
           AND c.relkind IN ('r', 'p')
           AND NOT c.relispartition
           AND c.relname NOT IN ('shared_batch_marker', 'processor_group_progress')
-          AND c.relname !~ '^shared_batch_(ops|authored_ops|exact_rc|custom_json_ops)_[01]$'
+          AND c.relname !~ '^shared_batch_(ops|authored_ops|exact_rc|custom_json_ops|comment_ops|vote_ops)_[01]$'
         ORDER BY n.nspname, c.relname
     LOOP
         EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(t::TEXT) AS h FROM %I.%I AS t) AS r',
@@ -669,7 +701,8 @@ DECLARE
     _line TEXT;
 BEGIN
     DROP TABLE IF EXISTS pg_temp.haf_stats_batch_ops, pg_temp.haf_stats_batch_authored_ops,
-        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops;
+        pg_temp.haf_stats_batch_exact_rc, pg_temp.haf_stats_batch_custom_json_ops,
+        pg_temp.haf_stats_batch_comment_ops, pg_temp.haf_stats_batch_vote_ops;
     DELETE FROM haf_stats_app.shared_batch_marker;
     DELETE FROM haf_stats_app.processor_group_progress;
     DELETE FROM hafd.ci_stage_attaches;
@@ -694,7 +727,7 @@ BEGIN
     EXECUTE format('SELECT count(*) FROM haf_stats_app.%I',
                    'shared_batch_ops_' || haf_stats_app.shared_batch_slot(_first, _last)) INTO copied;
 
-    _shared := haf_stats_app.attach_shared_batch_stage(_first, _last, ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops']);
+    _shared := haf_stats_app.attach_shared_batch_stage(_first, _last, haf_stats_app.shared_batch_group_stages());
     staged := array_to_string(_shared, ',') || E'\n';
     FOREACH _stage IN ARRAY _shared LOOP
         EXECUTE format('SELECT %L || ''|'' || COUNT(*) || ''|'' || md5(COALESCE(string_agg(h, '''' ORDER BY h), '''')) FROM (SELECT md5(t::TEXT) AS h FROM pg_temp.%I AS t) AS r',
@@ -853,7 +886,7 @@ DECLARE
     _attaches TEXT;
 BEGIN
     SELECT * INTO _own FROM ci_runs WHERE name = 'own';
-    IF split_part(_own.staged, E'\n', 1) <> 'authored_ops,custom_json_ops,exact_rc,ops'
+    IF split_part(_own.staged, E'\n', 1) <> 'authored_ops,comment_ops,custom_json_ops,exact_rc,ops,vote_ops'
        OR _own.staged !~ 'ops\|[1-9]' OR _own.written !~ 'network_op_daily\|[1-9]' THEN
         RAISE EXCEPTION 'FAIL: own: the groups attached no shared stage, or read or wrote nothing:%', E'\n' || _own.staged || _own.written;
     END IF;

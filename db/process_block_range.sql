@@ -512,16 +512,23 @@ $$;
 --                vote rollup's refresh are the shards' rollup (process_content_votes_rollup).
 --                Before content, so that content's engagement refresh in one session reads the
 --                batch's vote counts; in the parallel sync the refreshes are deferred
+--   community_registry
+--                community_registry, community_role: reads the staged account_created and
+--                community custom_json ops. Read by the content rollup alone, which waits for
+--                it as for the content shards (sharded_groups()): a group of its own rather than
+--                the first content shard's work over the whole batch beside its accounts' (#196)
 --   content      content_stats' comment side and content_cohorts. A group per account shard
 --                (content_shards()), each classifying and writing only its accounts' comments
 --                (comment_registry, network_author_daily, the authors' account_content_daily
 --                counts, the posts they create in post_engagement, author_cohort_members),
 --                content_stats before content_cohorts (which reads the shard's
---                network_author_daily rows); the first shard also applies community_registry.
---                What other accounts' rows, a community or a day key -- the replies a post's
---                author receives, the communities, the per-day counts and touched days, the
---                refreshes -- is the shards' rollup (process_content_rollup), which reads
---                community_registry
+--                network_author_daily rows). What other accounts' rows, a community or a day
+--                key -- the replies a post's author receives, the communities, the per-day
+--                counts and touched days, the refreshes -- is the shards' rollup
+--                (process_content_rollup), which reads community_registry. The votes and content
+--                shards read the batch's comment and vote ops decoded once per batch
+--                (prepare_batch_content_ops, db/process_content_stats.sql), each its own
+--                accounts' rows by a staged key, not by decoding every op (#196)
 --   custom_json  account_custom_json_*: reads prepare_batch_authored_ops, prepare_batch_exact_rc
 --                and prepare_batch_custom_json_ops. A group per account shard
 --                (custom_json_shards()), each writing only its accounts' rows
@@ -530,9 +537,10 @@ $$;
 -- A sharded group's rollup (sharded_groups()) applies what its shards leave for it: rows another
 -- shard's accounts, or the whole batch, key, which the shards could not upsert at once without
 -- waiting on each other's row locks until commit, or deadlocking. It runs once every shard of the
--- group has applied the batch: in process_block_range after the group's shards; in the parallel
--- sync in the transaction of whichever shard commits last (process_processor_group), so beside the
--- other groups rather than after them (run_shard_rollup).
+-- group, and every group it waits for, has applied the batch: in process_block_range after the
+-- groups; in the parallel sync in the transaction of whichever of them commits last
+-- (process_processor_group), so beside the other groups rather than after them
+-- (run_shard_rollup).
 --
 -- Each group writes its own deferred_rollup_refreshes rows (keyed by processor). Every group
 -- starts by staging the batch's operations: in one session the first group stages them and the
@@ -672,19 +680,22 @@ AS $$
     SELECT ARRAY['content_0', 'content_1', 'content_2', 'content_3']::TEXT [];
 $$;
 
--- The sharded groups in call order: each group's name (its shards' prefix), its shards, and
--- whether it has a rollup that runs once every shard has applied the batch (run_shard_rollup).
+-- The sharded groups in call order: each group's name (its shards' prefix), its shards, whether
+-- it has a rollup that runs once every shard has applied the batch (run_shard_rollup), and the
+-- groups other than its shards whose writes of the batch the rollup reads, so that it runs only
+-- once they have applied the batch too: community_registry, which the content rollup reads with
+-- the batch's communities in it.
 DROP FUNCTION IF EXISTS haf_stats_app.sharded_groups;
 CREATE OR REPLACE FUNCTION haf_stats_app.sharded_groups()
-RETURNS TABLE (family TEXT, shards TEXT [], rollup BOOLEAN)
+RETURNS TABLE (family TEXT, shards TEXT [], rollup BOOLEAN, rollup_after TEXT [])
 LANGUAGE sql
 IMMUTABLE
 AS $$
     VALUES
-        ('users', haf_stats_app.users_shards(), FALSE),
-        ('votes', haf_stats_app.votes_shards(), TRUE),
-        ('content', haf_stats_app.content_shards(), TRUE),
-        ('custom_json', haf_stats_app.custom_json_shards(), FALSE);
+        ('users', haf_stats_app.users_shards(), FALSE, '{}'::TEXT []),
+        ('votes', haf_stats_app.votes_shards(), TRUE, '{}'::TEXT []),
+        ('content', haf_stats_app.content_shards(), TRUE, ARRAY['community_registry']::TEXT []),
+        ('custom_json', haf_stats_app.custom_json_shards(), FALSE, '{}'::TEXT []);
 $$;
 
 -- A batch in flight under an install whose groups had no users_ops: its first users shard, or the
@@ -730,6 +741,25 @@ BEGIN
 END
 $$;
 
+-- A batch in flight under an install whose groups had no community_registry: its first content
+-- shard, or the content group unsharded, applied the batch's community_registry, so
+-- community_registry has applied what that group has. Before processor_groups() below names
+-- community_registry, which is how this tells such an install apart; and before the migration
+-- below carries a 'content' row over to the content shards.
+DO $$
+BEGIN
+    IF to_regprocedure('haf_stats_app.processor_groups()') IS NOT NULL THEN
+        IF NOT 'community_registry' = ANY(haf_stats_app.processor_groups()) THEN
+            INSERT INTO haf_stats_app.processor_group_progress (group_name, first_block, last_block, seconds)
+            SELECT 'community_registry', p.first_block, p.last_block, NULL
+            FROM haf_stats_app.processor_group_progress AS p
+            WHERE p.group_name IN ('content_0', 'content')
+            ON CONFLICT (group_name) DO NOTHING;
+        END IF;
+    END IF;
+END
+$$;
+
 -- The groups in call order: the order process_block_range runs them in.
 DROP FUNCTION IF EXISTS haf_stats_app.processor_groups;
 CREATE OR REPLACE FUNCTION haf_stats_app.processor_groups()
@@ -740,6 +770,7 @@ AS $$
     SELECT ARRAY['financial', 'users_ops']::TEXT []
            || haf_stats_app.users_shards()
            || haf_stats_app.votes_shards()
+           || ARRAY['community_registry']::TEXT []
            || haf_stats_app.content_shards()
            || haf_stats_app.custom_json_shards()
            || ARRAY['network']::TEXT [];
@@ -846,9 +877,10 @@ $$;
 -- Shared batch staging
 --
 -- During parallel massive sync a batch is staged once into UNLOGGED tables every connection
--- reads: the four per-batch stages a group's processors read (prepare_batch_ops,
--- prepare_batch_authored_ops, prepare_batch_exact_rc, prepare_batch_custom_json_ops), filled by
--- the same fill_batch_* functions as the temp tables. scripts/haf_stats_parallel.py runs the
+-- reads: the per-batch stages a group's processors read (shared_batch_group_stages():
+-- prepare_batch_ops, prepare_batch_authored_ops, prepare_batch_exact_rc,
+-- prepare_batch_custom_json_ops, and prepare_batch_content_ops' comment_ops and vote_ops), filled
+-- by the same fill_batch_* functions as the temp tables. scripts/haf_stats_parallel.py runs the
 -- steps of shared_batch_stage_levels() in level order, each in a transaction of its own
 -- (stage_shared_batch): on one worker connection in one round trip, or, once staging a batch
 -- takes long enough, the slot level and then the chains of shared_batch_stage_chains() at once,
@@ -874,7 +906,7 @@ $$;
 -- are never wrong for their range, and the rebuild scripts, which stage in their own session,
 -- never read them.
 --
--- The slot step claims a slot for the range: it deletes the slot's marker rows, empties its four
+-- The slot step claims a slot for the range: it deletes the slot's marker rows, empties its
 -- tables with TRUNCATE and marks the slot as the range's (stage 'slot'), so nothing is left for
 -- autovacuum to reclaim; the tables leave autovacuum off. A slot is the range's only under the
 -- part count its slot step recorded (ops_parts): each part's sub-range follows from that count, so
@@ -898,7 +930,10 @@ $$;
 -- after the ops parts took 4.2-6.0 s in the dense blocks, against 2.9-5.5 s for the slowest group
 -- (#172). Part k of each reads only part k's sub-range of the ops table, and the exact_rc part
 -- then loads that sub-range's custom_json ops too, so the last of the exact_rc parts marks both
--- stages complete. Part k of each needs only ops part k, not the whole ops stage: it starts once
+-- stages complete; likewise the authored_ops part loads its sub-range's content ops
+-- (fill_batch_content_ops), and the last of them marks authored_ops, comment_ops and vote_ops
+-- complete. In a part of their own the content ops would hold a connection more per chain (#196).
+-- Part k of each needs only ops part k, not the whole ops stage: it starts once
 -- ops part k's marker is in (shared_batch_stage_chains()), so the parts of a split staging run
 -- as chains rather than level by level, and a staging takes about its slowest chain, not its
 -- slowest ops part plus its slowest part after it (#177). Each load is analyzed, as the temp
@@ -923,7 +958,8 @@ $$;
 -- The slot keeps an op's body only where something reads it from the staged ops: the types of
 -- shared_batch_body_types(), each read by a processor, and the custom_json ops whose id is
 -- 'community', the only ones process_community_registry parses; the others' body_value is NULL
--- (fill_shared_batch_ops). What the readers derive from the other bodies is computed as each op is
+-- (fill_shared_batch_ops). Of a comment op's body only the fields its readers parse are kept, not
+-- its text (#196). What the readers derive from the other bodies is computed as each op is
 -- loaded: op_bytes, as on the temp table, and signers, the signing accounts (op_signers) of each
 -- non-virtual op whose body is not kept, which fill_batch_authored_ops reads instead of its body
 -- (#180).
@@ -957,8 +993,9 @@ DROP FUNCTION IF EXISTS haf_stats_app.analyze_shared_batch_stage;
 
 -- Before #171 the ops stage was one step, and the stage CHECK admitted no slot or part rows; before
 -- #172 it admitted the ops stage's parts only; before #182 it had no ops_source; before #195 no
--- ops_parts, so its slots' part count is unknown and none is reused. The table holds only what a
--- crash may empty anyway, so it is recreated rather than altered.
+-- ops_parts, so its slots' part count is unknown and none is reused; before #196 it admitted no
+-- content ops stages. The table holds only what a crash may empty anyway, so it is recreated
+-- rather than altered.
 DO $$
 BEGIN
     IF TO_REGCLASS('haf_stats_app.shared_batch_marker') IS NOT NULL AND (NOT EXISTS (
@@ -966,6 +1003,7 @@ BEGIN
         WHERE c.conrelid = TO_REGCLASS('haf_stats_app.shared_batch_marker')
           AND c.contype = 'c'
           AND position('^(ops|authored_ops|exact_rc)_[0-9]+$' IN pg_get_constraintdef(c.oid)) > 0
+          AND position('vote_ops' IN pg_get_constraintdef(c.oid)) > 0
     ) OR NOT EXISTS (
         SELECT FROM pg_attribute AS a
         WHERE a.attrelid = TO_REGCLASS('haf_stats_app.shared_batch_marker')
@@ -1012,7 +1050,7 @@ $$;
 CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_marker (
     slot SMALLINT NOT NULL CHECK (slot IN (0, 1)),
     stage TEXT NOT NULL CHECK (
-        stage IN ('slot', 'ops', 'authored_ops', 'exact_rc', 'custom_json_ops')
+        stage IN ('slot', 'ops', 'authored_ops', 'exact_rc', 'custom_json_ops', 'comment_ops', 'vote_ops')
         OR stage ~ '^(ops|authored_ops|exact_rc)_[0-9]+$'
     ),
     first_block INT NOT NULL,
@@ -1117,6 +1155,58 @@ CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_custom_json_ops_1
     rc_exact BIGINT
 ) WITH (autovacuum_enabled = FALSE);
 
+CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_comment_ops_0 (
+    op_id BIGINT NOT NULL,
+    op_type_id SMALLINT NOT NULL,
+    block_num INT NOT NULL,
+    op_time TIMESTAMP NOT NULL,
+    day DATE NOT NULL,
+    author TEXT,
+    permlink TEXT,
+    parent_author TEXT,
+    parent_permlink TEXT,
+    author_id INT,
+    author_key INT
+) WITH (autovacuum_enabled = FALSE);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_comment_ops_1 (
+    op_id BIGINT NOT NULL,
+    op_type_id SMALLINT NOT NULL,
+    block_num INT NOT NULL,
+    op_time TIMESTAMP NOT NULL,
+    day DATE NOT NULL,
+    author TEXT,
+    permlink TEXT,
+    parent_author TEXT,
+    parent_permlink TEXT,
+    author_id INT,
+    author_key INT
+) WITH (autovacuum_enabled = FALSE);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_vote_ops_0 (
+    op_id BIGINT NOT NULL,
+    block_num INT NOT NULL,
+    day DATE NOT NULL,
+    voter TEXT,
+    author TEXT,
+    permlink TEXT,
+    weight INT,
+    voter_key INT,
+    author_key INT
+) WITH (autovacuum_enabled = FALSE);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS haf_stats_app.shared_batch_vote_ops_1 (
+    op_id BIGINT NOT NULL,
+    block_num INT NOT NULL,
+    day DATE NOT NULL,
+    voter TEXT,
+    author TEXT,
+    permlink TEXT,
+    weight INT,
+    voter_key INT,
+    author_key INT
+) WITH (autovacuum_enabled = FALSE);
+
 -- The op types whose body the shared ops table keeps for every op (fill_shared_batch_ops): those a
 -- processor reads body_value of from the staged ops. vote, comment, delete_comment and
 -- ineffective_delete_comment for process_content_stats (comment for process_content_cohorts too),
@@ -1158,7 +1248,10 @@ $$;
 -- ops part's view of its slot's ops table (stage_shared_batch) -- as fill_batch_ops loads the full
 -- set, but with each op's body only where a reader parses it: for the types of
 -- shared_batch_body_types(), and for the custom_json ops whose id is 'community', the only ones
--- whose body a processor reads (process_community_registry). Each other non-virtual op gets its
+-- whose body a processor reads (process_community_registry). Of a comment op's body only the
+-- fields its readers parse -- author, permlink, parent_author and parent_permlink, which
+-- fill_batch_authored_ops and fill_batch_content_ops read -- not its text, which made every
+-- reader of it read and decompress the whole body (#196). Each other non-virtual op gets its
 -- signers (op_signers) instead, which is all fill_batch_authored_ops reads its body for; an op that
 -- keeps its body keeps no signers, which fill_batch_authored_ops reads from the body as on the temp
 -- table. op_bytes is computed from the body either way. Returns the number of rows loaded.
@@ -1223,7 +1316,11 @@ BEGIN
                     o.op_type_id,
                     o.created_at,
                     o.created_at::DATE,
-                    CASE WHEN k.kept THEN o.body_value END,
+                    CASE WHEN o.op_type_id = 1 THEN jsonb_build_object(
+                             'author', o.body_value -> 'author', 'permlink', o.body_value -> 'permlink',
+                             'parent_author', o.body_value -> 'parent_author',
+                             'parent_permlink', o.body_value -> 'parent_permlink')
+                         WHEN k.kept THEN o.body_value END,
                     CASE WHEN ot.is_virtual IS NOT TRUE THEN octet_length(o.body_value::TEXT) END,
                     o.custom_json_type_id,
                     CASE WHEN NOT k.kept AND NOT ot.is_virtual THEN ARRAY(
@@ -1412,6 +1509,18 @@ AS $$
     LIMIT 1;
 $$;
 
+-- The stages a group reads, each its prepare_batch_* function's temp table's stand-in. The
+-- authored_ops parts load comment_ops' and vote_ops' too (fill_batch_content_ops), as the exact_rc
+-- parts load custom_json_ops'.
+DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_group_stages;
+CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_group_stages()
+RETURNS TEXT []
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops', 'comment_ops', 'vote_ops']::TEXT [];
+$$;
+
 -- Whether every stage a group reads is complete for exactly _first_block.._last_block.
 DROP FUNCTION IF EXISTS haf_stats_app.shared_batch_complete;
 CREATE OR REPLACE FUNCTION haf_stats_app.shared_batch_complete(
@@ -1422,10 +1531,10 @@ RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
 AS $$
-    SELECT COUNT(DISTINCT m.stage) = 4
+    SELECT COUNT(DISTINCT m.stage) = cardinality(haf_stats_app.shared_batch_group_stages())
     FROM haf_stats_app.shared_batch_marker AS m
     WHERE m.first_block = _first_block AND m.last_block = _last_block
-      AND m.stage IN ('ops', 'authored_ops', 'exact_rc', 'custom_json_ops');
+      AND m.stage = ANY(haf_stats_app.shared_batch_group_stages());
 $$;
 
 -- Where the ops parts of _first_block.._last_block copied its ops from once every stage a group
@@ -1511,7 +1620,7 @@ $$;
 -- own that the caller commits. A no-op when the range reaches past HAF's irreversible block (its
 -- blocks are not all in hafd.blocks yet), when every group has applied part of the batch, or when
 -- the step's stage is already complete for the range (a batch delivered again after a failed
--- group, or staged ahead). The slot step empties the slot's four tables first: the others are
+-- group, or staged ahead). The slot step empties the slot's tables first: the others are
 -- built in it. So the later steps find their tables holding no rows of another range: a stage's
 -- rows commit only with its marker row, and the step runs only while that marker is missing. The
 -- steps after slot may run at once, each in its own session: the parts of a stage fill disjoint
@@ -1600,9 +1709,10 @@ BEGIN
     IF _step = 'slot' THEN
         -- The marker rows first: deleting one waits for a group still reading its stage.
         DELETE FROM haf_stats_app.shared_batch_marker WHERE slot = _slot;
-        EXECUTE format('TRUNCATE haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I',
+        EXECUTE format('TRUNCATE haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I, haf_stats_app.%I',
                        'shared_batch_ops_' || _slot, 'shared_batch_authored_ops_' || _slot,
-                       'shared_batch_exact_rc_' || _slot, 'shared_batch_custom_json_ops_' || _slot);
+                       'shared_batch_exact_rc_' || _slot, 'shared_batch_custom_json_ops_' || _slot,
+                       'shared_batch_comment_ops_' || _slot, 'shared_batch_vote_ops_' || _slot);
         -- The ops parts load without it; the ops stage's index step builds it.
         EXECUTE format('DROP INDEX IF EXISTS haf_stats_app.%I', 'shared_batch_ops_' || _slot || '_type_idx');
         -- Once for the batch, for its every step ("Shared batch staging").
@@ -1693,6 +1803,13 @@ BEGIN
             EXECUTE format('CREATE TEMP VIEW haf_stats_batch_authored_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
             PERFORM haf_stats_app.fill_batch_authored_ops();
             DROP VIEW pg_temp.haf_stats_batch_authored_ops;
+            -- The content ops' part k: decoded once here rather than by every content and votes
+            -- shard ("Content ops", db/process_content_stats.sql). Timed with the part.
+            EXECUTE format('CREATE TEMP VIEW haf_stats_batch_comment_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_comment_ops_' || _slot);
+            EXECUTE format('CREATE TEMP VIEW haf_stats_batch_vote_ops AS SELECT * FROM haf_stats_app.%I', 'shared_batch_vote_ops_' || _slot);
+            PERFORM haf_stats_app.fill_batch_content_ops();
+            DROP VIEW pg_temp.haf_stats_batch_comment_ops;
+            DROP VIEW pg_temp.haf_stats_batch_vote_ops;
         ELSE
             -- The custom_json ops' part k joins part k's ops to the shares this part just loaded.
             EXECUTE format('CREATE TEMP VIEW haf_stats_batch_exact_rc AS SELECT * FROM haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
@@ -1722,8 +1839,11 @@ BEGIN
             CASE _stage
             WHEN 'authored_ops' THEN
                 EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_authored_ops_' || _slot);
+                EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_comment_ops_' || _slot);
+                EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_vote_ops_' || _slot);
                 INSERT INTO haf_stats_app.shared_batch_marker (slot, stage, first_block, last_block)
-                VALUES (_slot, 'authored_ops', _first_block, _last_block);
+                VALUES (_slot, 'authored_ops', _first_block, _last_block), (_slot, 'comment_ops', _first_block, _last_block),
+                       (_slot, 'vote_ops', _first_block, _last_block);
             WHEN 'exact_rc' THEN
                 EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_exact_rc_' || _slot);
                 EXECUTE format('ANALYZE haf_stats_app.%I', 'shared_batch_custom_json_ops_' || _slot);
@@ -1798,12 +1918,12 @@ BEGIN
     WHEN 'votes_shard' THEN
         PERFORM haf_stats_app.process_content_votes(_first_block, _last_block, _batch_first, _shard);
         IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_content_votes', _first_block, _last_block, _t, '{vote_operation,comment_operation}', NULL, _shard); END IF;
+    WHEN 'community_registry' THEN
+        -- Read by the content rollup alone, which runs only once this group has committed it
+        -- (sharded_groups()).
+        PERFORM haf_stats_app.process_community_registry(_first_block, _last_block);
+        IF _timed THEN PERFORM haf_stats_app.report_processor_timing('process_community_registry', _first_block, _last_block, _t, '{account_created_operation,custom_json_operation}', NULL); END IF;
     WHEN 'content_shard' THEN
-        -- Read by the content rollup alone, which runs once this shard has committed it.
-        IF _shard = 0 THEN
-            PERFORM haf_stats_app.process_community_registry(_first_block, _last_block);
-            IF _timed THEN _t := haf_stats_app.report_processor_timing('process_community_registry', _first_block, _last_block, _t, '{account_created_operation,custom_json_operation}', NULL); END IF;
-        END IF;
         -- The votes group applies the batch's vote ops.
         PERFORM haf_stats_app.process_content_stats(_first_block, _last_block, FALSE, _shard);
         IF _timed THEN _t := haf_stats_app.report_processor_timing('process_content_stats', _first_block, _last_block, _t, '{comment_operation,delete_comment_operation,ineffective_delete_comment_operation}', NULL, _shard); END IF;
@@ -1872,10 +1992,11 @@ BEGIN
 END;
 $$;
 
--- In the transaction of _group, a shard of _shards that has just applied its share of the batch
--- _first_block.._last_block: TRUE when every other shard of _shards has committed the whole batch
+-- In the transaction of _group, one of _shards -- a sharded group's shards, then the groups its
+-- rollup waits for (sharded_groups()) -- that has just applied its share of the batch
+-- _first_block.._last_block: TRUE when every other group of _shards has committed the whole batch
 -- (its progress row reaches _last_block), so this one is the last and runs the group's rollup.
--- Every shard asks under one lock per group, held until its commit, so of two shards finishing at
+-- Every one asks under one lock per sharded group, held until its commit, so of two finishing at
 -- once the second asks once the first has committed, and exactly one of them finds every other
 -- row. The lock's commit makes the row it guards visible before the next waiter's query.
 DROP FUNCTION IF EXISTS haf_stats_app.last_shard_to_commit;
@@ -1921,14 +2042,18 @@ DECLARE
     _shared TEXT [];
     _family TEXT;
     _shards TEXT [];
+    -- The groups that apply the batch before _group's sharded group's rollup can: its shards, then
+    -- the groups it waits for (sharded_groups()).
+    _members TEXT [];
     _rollup BOOLEAN;
 BEGIN
     IF NOT _group = ANY(haf_stats_app.processor_groups()) THEN
         RAISE EXCEPTION 'haf_stats: unknown processor group %', _group;
     END IF;
-    SELECT g.family, g.shards, g.rollup INTO _family, _shards, _rollup
+    SELECT g.family, CASE WHEN _group = ANY(g.shards) THEN g.shards END, g.shards || g.rollup_after, g.rollup
+    INTO _family, _shards, _members, _rollup
     FROM haf_stats_app.sharded_groups() AS g
-    WHERE _group = ANY(g.shards);
+    WHERE _group = ANY(g.shards || g.rollup_after);
     -- Serialises two calls for the same group (a worker of a coordinator that died, still
     -- running when the batch is delivered again), so the second reads the first's progress row.
     PERFORM pg_advisory_xact_lock(hashtext('haf_stats_app.processor_group_progress'), hashtext(_group));
@@ -1945,13 +2070,12 @@ BEGIN
     PERFORM haf_stats_app.prepare_rollup_refreshes(TRUE);
     -- The stages are attached only for exactly the share this group applies: a share that
     -- starts past the batch's first block stages its own copy.
-    _shared := haf_stats_app.attach_shared_batch_stage(_from, _last_block,
-                                                       ARRAY['ops', 'authored_ops', 'exact_rc', 'custom_json_ops']);
+    _shared := haf_stats_app.attach_shared_batch_stage(_from, _last_block, haf_stats_app.shared_batch_group_stages());
     PERFORM haf_stats_app.run_processor_group(_group, _from, _last_block, _shared, _first_block);
     -- Before the stages are detached: the rollup reads them for the whole batch, which they hold
     -- unless this share starts past its first block.
     IF _rollup THEN
-        IF haf_stats_app.last_shard_to_commit(_group, _shards, _first_block, _last_block) THEN
+        IF haf_stats_app.last_shard_to_commit(_group, _members, _first_block, _last_block) THEN
             PERFORM haf_stats_app.run_shard_rollup(_family, _first_block, _last_block);
         END IF;
     END IF;
@@ -2037,12 +2161,12 @@ BEGIN
             _ran := _ran || _group;
         END IF;
     END LOOP;
-    -- The rollup of every group a shard of which has applied the batch here; when none has, the
-    -- shard that committed last in the parallel sync ran it. In call order: content's engagement
-    -- refresh reads the votes rollup's touched days.
+    -- The rollup of every group a shard of which, or a group its rollup waits for, has applied the
+    -- batch here; when none has, the group that committed last in the parallel sync ran it. In
+    -- call order: content's engagement refresh reads the votes rollup's touched days.
     FOR _family IN
         SELECT g.family FROM haf_stats_app.sharded_groups() WITH ORDINALITY AS g
-        WHERE g.rollup AND g.shards && _ran
+        WHERE g.rollup AND (g.shards || g.rollup_after) && _ran
         ORDER BY g.ordinality
     LOOP
         PERFORM haf_stats_app.run_shard_rollup(_family, _first_block, _last_block);

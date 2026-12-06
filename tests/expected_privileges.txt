@@ -33,6 +33,7 @@ function haf_stats_app.exact_rc_for_staged_range(_first_block integer, _last_blo
 function haf_stats_app.exact_rc_op_cap() | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.expected_op_type_names() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_authored_ops() | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.fill_batch_content_ops() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_custom_json_ops() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_exact_rc(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.fill_batch_ops(_first_block integer, _last_block integer, _types integer[], _full_set boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -55,7 +56,8 @@ function haf_stats_app.network_custom_json_rows(_first_block integer, _last_bloc
 function haf_stats_app.network_op_rows(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.op_signers(_op_type_id integer, _type_name text, _body jsonb, _safe boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_batch_authored_ops(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
-function haf_stats_app.prepare_batch_creations(_first_block integer, _last_block integer, _hivemind boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.prepare_batch_content_ops(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.prepare_batch_creations(_first_block integer, _last_block integer, _hivemind boolean, _shard integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_batch_custom_json_ops(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_batch_exact_rc(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.prepare_batch_ops(_first_block integer, _last_block integer, _op_types integer[]) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -134,6 +136,7 @@ function haf_stats_app.set_daily_retention_floor(_daily_table text, _kept_from d
 function haf_stats_app.sharded_groups() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_body_types() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_complete(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.shared_batch_group_stages() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_ops_parts() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_ops_source(_first_block integer, _last_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.shared_batch_parted_stages() | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -151,6 +154,7 @@ function haf_stats_app.top_accounts_window_retained(_from date, _to date, _now d
 function haf_stats_app.try_jsonb(_txt text) | owner=haf_stats_owner | secdef=false | acl=PUBLIC:EXECUTE,haf_stats_user:EXECUTE
 function haf_stats_app.upgrade_daily_retention(IN _commit boolean) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.users_shards() | owner=haf_stats_owner | secdef=false | acl=<default>
+function haf_stats_app.vote_shard_key(_name text) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.vote_shard_of(_name text, _shards integer) | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.votes_shards() | owner=haf_stats_owner | secdef=false | acl=<default>
 function haf_stats_app.wait_for_hivemind(_block integer) | owner=haf_stats_owner | secdef=false | acl=<default>
@@ -200,6 +204,8 @@ table haf_stats_app.haf_stats | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.processor_group_progress | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_authored_ops_0 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_authored_ops_1 | owner=haf_stats_owner | acl=<default>
+table haf_stats_app.shared_batch_comment_ops_0 | owner=haf_stats_owner | acl=<default>
+table haf_stats_app.shared_batch_comment_ops_1 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_custom_json_ops_0 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_custom_json_ops_1 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_exact_rc_0 | owner=haf_stats_owner | acl=<default>
@@ -207,6 +213,8 @@ table haf_stats_app.shared_batch_exact_rc_1 | owner=haf_stats_owner | acl=<defau
 table haf_stats_app.shared_batch_marker | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_ops_0 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.shared_batch_ops_1 | owner=haf_stats_owner | acl=<default>
+table haf_stats_app.shared_batch_vote_ops_0 | owner=haf_stats_owner | acl=<default>
+table haf_stats_app.shared_batch_vote_ops_1 | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.vote_shard_days | owner=haf_stats_owner | acl=<default>
 table haf_stats_app.vote_shard_touched_days | owner=haf_stats_owner | acl=<default>
 table haf_stats_backend.account_cohort_members | owner=haf_stats_owner | acl=haf_stats_user:SELECT

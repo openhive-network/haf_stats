@@ -892,11 +892,11 @@ stops instead of proceeding ([#75](https://gitlab.syncad.com/hive/haf_stats/-/is
 connections the massive sync spreads each batch over. With `1` every batch runs in one
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
-batch's processors run in nineteen groups (`haf_stats_app.processor_groups()`, described in
+batch's processors run in twenty groups (`haf_stats_app.processor_groups()`, described in
 `db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
-logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than nineteen
-adds nothing, because there are nineteen groups. Staging the next batch takes up to eight more
+logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than twenty
+adds nothing, because there are twenty groups. Staging the next batch takes up to eight more
 connections at once, and the batches' daily retention one more (below).
 
 Four of the groups are shards of `process_custom_json`
@@ -935,7 +935,23 @@ name of the batch up in every shard. A content shard classifies the comment ops 
 id is *i* modulo 4: a comment's create-or-edit decision reads and writes only its own
 `comment_registry` row, so it is its author's shard's alone, and the shard writes its authors'
 `comment_registry`, `network_author_daily`, posts and comments in `account_content_daily`, new posts
-in `post_engagement` and `author_cohort_members`. `content_0` also applies `community_registry`.
+in `post_engagement` and `author_cohort_members`. `community_registry` is a group of its own,
+`community_registry` ([#196](https://gitlab.syncad.com/hive/haf_stats/-/issues/196)), rather than
+the first content shard's work over the whole batch beside its accounts', as `users_ops` is for the
+users shards; the content rollup reads it, so it waits for that group as for the content shards.
+
+Read from the staged ops, every votes and content shard decoded every vote and comment op of the
+batch -- a comment op's body carries its text -- and resolved every comment author, before it could
+tell its own ops apart: on a steem-19 bench at 64M the four content shards together took 2.04 s a
+batch against 1.13 s for the unsharded group, and the votes shards 0.50 s against 0.27 s. So the
+fields they read are decoded once per batch, into two stages of their own
+(`haf_stats_app.prepare_batch_content_ops`): `comment_ops`, the comment and delete ops with each
+author's account id, the content shard key, and `vote_ops`, the vote ops; each name with its
+`vote_shard_key`, the hash a votes shard reduces modulo the number of shards. A shard reads only
+its own accounts' rows by those keys. In the parallel sync the `authored_ops_<k>` staging steps
+load them, part k each, beside the authored ops, so no step and no connection is added; in one
+session the first shard to read them stages them. On the hivemind source a content shard also reads
+only its authors' creations from `hive_posts`.
 
 What a shard derives for rows it does not own -- a reply's credit to its parent's author
 (`replies_received`, `post_engagement.reply_count`), the communities, which a reply inherits from a
@@ -960,7 +976,7 @@ financial, content and network on one connection. Two shards of one group never 
 connection while another connection has none of that group. With more shards than connections
 the extra ones spread one per connection. Among the connections that allows, a group goes to the
 one whose groups add up to the least time so far. So a batch's groups take about the longest
-group, or the nineteen groups' total divided by the parallelism, whichever is more. The exception
+group, or the twenty groups' total divided by the parallelism, whichever is more. The exception
 is a parallelism equal to the shard count, where every connection must hold one shard of each
 sharded group. At 62.7M on steem-20 the groups added up to about 27 s a batch, with content at
 4.1-5.5 s and votes up to 4.4 s as one group each; split four ways they are about 1.2 s and 0.9 s a
@@ -1168,7 +1184,8 @@ builds it, before its ANALYZE, once every part is in, as the session-local stagi
 after its load. The reader parts that start before then scan the table with their op id range
 as a filter. And it keeps an op's body only where something parses it from the staged ops: the
 types of `haf_stats_app.shared_batch_body_types()`, and the custom_json ops whose id is
-`community`. For every other non-virtual op the load stores its signers instead
+`community`; of a comment op only its author, permlink and parents, not its text
+([#196](https://gitlab.syncad.com/hive/haf_stats/-/issues/196)). For every other non-virtual op the load stores its signers instead
 (`haf_stats_app.op_signers`), which is all the authored_ops parts read its body for, and still
 computes `op_bytes` from the body. The staged and processed rows stay the single-session path's
 (`tests/ci_shared_ops_parts_equality.sql`, `tests/ci_shared_ops_parts_connections.sql`). The parts

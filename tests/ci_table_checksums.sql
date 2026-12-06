@@ -24,6 +24,6 @@ WHERE n.nspname IN ('haf_stats_app', 'haf_stats_backend')
       ('haf_stats_backend', 'hp_distribution_snapshot'),
       ('haf_stats_app', 'shared_batch_marker')
   )
-  AND c.relname !~ '^shared_batch_(ops|authored_ops|exact_rc|custom_json_ops)_[01]$'
+  AND c.relname !~ '^shared_batch_(ops|authored_ops|exact_rc|custom_json_ops|comment_ops|vote_ops)_[01]$'
 ORDER BY n.nspname, c.relname
 \gexec
