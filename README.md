@@ -893,7 +893,7 @@ connections the massive sync spreads each batch over. With `1` every batch runs 
 session, as it always has. Above `1`, `process_blocks` runs `haf_app_driver.py` with
 `scripts/haf_stats_parallel.py` as its range processor: during `MASSIVE_PROCESSING` the
 batch's processors run in twenty groups (`haf_stats_app.processor_groups()`, described in
-`db/process_block_range.sql`), dealt out to that many connections at most, which run at once,
+`db/process_block_range.sql`), taken by that many connections at most, which run at once,
 and live sync stays on the driver's one session. A value that is not a positive integer is
 logged and treated as `1`. The legacy `CALL main()` loop ignores the setting. More than twenty
 adds nothing, because there are twenty groups. Staging the next batch takes up to eight more
@@ -969,20 +969,25 @@ failure keeps what the committed shards contributed. Redefining `votes_shards()`
 `content_shards()` as `{content}` makes them one group each again, which the CI sync compares with
 the four shards.
 
-Each batch's groups are dealt by the seconds each group took in the last batch that reported them
-(`group_seconds`, below), longest first. The first batch goes by fixed weights per group (about
-the past-55M times below, a group's split evenly among its shards), not by call order, which put
-financial, content and network on one connection. Two shards of one group never share a
-connection while another connection has none of that group. With more shards than connections
-the extra ones spread one per connection. Among the connections that allows, a group goes to the
-one whose groups add up to the least time so far. So a batch's groups take about the longest
-group, or the twenty groups' total divided by the parallelism, whichever is more. The exception
-is a parallelism equal to the shard count, where every connection must hold one shard of each
-sharded group. At 62.7M on steem-20 the groups added up to about 27 s a batch, with content at
+Each batch's groups wait in one queue, longest first by the seconds each group took in the last
+batch that reported them (`group_seconds`, below), and each connection takes the next group, in a
+round trip of its own, as soon as it is free
+([#199](https://gitlab.syncad.com/hive/haf_stats/-/issues/199)). The first batch goes by fixed
+weights per group (about the past-55M times below, a group's split evenly among its shards), not by
+call order, which put financial, content and network on one connection. A group's time changes by a
+median 29% from one batch to the next (steem-20 at 64-76M), so dealing the groups to connections
+before the batch by the last batch's times left the busiest connection at 3.2 s a batch where the
+best deal of the batch's own times was 2.45 s; taken as connections free up, a group that runs long
+only delays its own connection, and the others take the rest. A group's shards are as long as each
+other, so they are next to each other in the queue and start on connections of their own; two run
+one after another on one connection only once every other connection is busy too. So a batch's
+groups take about the longest group, or the twenty groups' total divided by the parallelism,
+whichever is more. A failed group does not stop the others: every group runs, and the batch fails
+once they have. At 62.7M on steem-20 the groups added up to about 27 s a batch, with content at
 4.1-5.5 s and votes up to 4.4 s as one group each; split four ways they are about 1.2 s and 0.9 s a
 shard, and the longest group is financial's 2.1-3.4 s. At a parallelism of 7 the groups then take
 about the total over 7, near 4 s, where content alone took 4.1-5.5 s before. The phases line logs
-each connection's groups (`connections`).
+the groups each connection ran, in order (`connections`).
 
 The vote side of the content processor is a group of its own, `votes`
 ([#188](https://gitlab.syncad.com/hive/haf_stats/-/issues/188), sharded since, as above): `process_content_votes` writes the
@@ -1089,9 +1094,11 @@ keeps its own session-local staging.
 A batch whose range was staged ahead waits on three round trips to the server in a row:
 `begin_parallel_range` and `finish_parallel_range` on the driver's connection, and the groups
 between them; one that was not also waits on its staging before the groups. Each worker connection
-gets its whole share of a batch in one query string, a `BEGIN; ...; COMMIT` block per staging step
-or group, so each step and group still commits on its own
-([#147](https://gitlab.syncad.com/hive/haf_stats/-/issues/147)). Where a round trip is slow this
+gets its share of a staging in one query string, a `BEGIN; ...; COMMIT` block per staging step, so
+each step still commits on its own
+([#147](https://gitlab.syncad.com/hive/haf_stats/-/issues/147)), and each group it takes in a
+round trip of its own, so the groups phase holds a round trip per group a connection runs, about
+three at twenty groups on seven connections (#199). Where a round trip is slow this
 is what a batch costs: in the gate, at about 0.14 s a round trip, the previous three round trips
 per step and per group (fourteen a batch) took about 2 s a batch, not the staging tables. Each
 batch logs a `haf_stats_batch_phases` line, whatever `haf_stats.processor_timings` says. It holds

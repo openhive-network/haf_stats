@@ -10,8 +10,9 @@ lane's check
 (tests/ci_parallel_sync_equality.sh); this file checks that the coordinator calls them so that
 it can: the batch staged in level order, or once split in chains that each wait only for their
 own ops part, and committed on a worker connection before any group starts, unless the previous batch staged exactly its range ahead, beside its own groups; the
-groups dealt out to at most `parallelism` worker connections and each committed there, every
-worker connection's work for a batch sent in one round trip, the batch finished on the driver's
+groups taken, longest first, by at most `parallelism` worker connections as each frees up and each
+committed there in a round trip of its own, every worker connection's staging for a batch sent in
+one round trip, the batch finished on the driver's
 connection only after every group committed, never after a failure, each batch's line naming
 the group times finish_parallel_range returned and the longest of them and the staging, each
 batch's daily retention committed on a connection of its own after its groups, one batch's after
@@ -30,7 +31,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
@@ -94,6 +94,8 @@ class FakeDb:
         step_delays: dict[str, float] | None = None,
         ops_source: str = "own",
         groups: list[str] | None = None,
+        barrier_groups: Sequence[str] | None = None,
+        group_time_scale: float = 0.0,
     ) -> None:
         self.massive = massive
         # What processor_groups() returns.
@@ -131,6 +133,10 @@ class FakeDb:
         # A staging step for a range past it stages nothing, as past HAF's irreversible block.
         self.irreversible = irreversible
         self.barrier = barrier
+        # The groups that wait on the barrier; every group when None.
+        self.barrier_groups = barrier_groups
+        # A group takes its seconds in group_seconds times this.
+        self.group_time_scale = group_time_scale
         self.lock = threading.Lock()
         self.log: list[tuple[str, str]] = []  # (connection name, event)
         self.committed: list[str] = []
@@ -295,8 +301,10 @@ class FakeConn:
         elif "process_processor_group" in statement:
             self.pending = name
             db.record(self.name, f"group {name} {first}..{last}")
-            if db.barrier is not None:
+            if db.barrier is not None and (db.barrier_groups is None or name in db.barrier_groups):
                 db.barrier.wait()
+            if db.group_time_scale:
+                time.sleep((db.group_seconds[name] or 0.0) * db.group_time_scale)
             if name == db.fail_group:
                 raise FakeDbError(f"injected failure in {name}")
             self.notices.append(f"INFO:  haf_stats_processor_timing {{\"step\":\"{name}\"}}\n")
@@ -616,21 +624,20 @@ def test_a_failed_split_staging_ahead_is_logged_and_the_batch_stages_itself(caps
             "injected failure in staging step authored_ops_1") in out
 
 
-def test_groups_sharing_a_connection_each_commit_on_their_own() -> None:
-    # Five groups on four connections: financial and network share the first. network failing
-    # after financial committed leaves financial's commit; financial failing runs no network.
-    db = FakeDb(fail_group="network")
-    with pytest.raises(FakeDbError, match="injected failure in network"):
-        coordinator(db, parallelism=4).process(driver_conn(db), 101, 10100)
-    assert sorted(db.committed) == sorted(g for g in GROUPS if g != "network")
-    shared = {n for n, e in db.log if e in ("group financial 101..10100", "group network 101..10100")}
-    assert len(shared) == 1
-
-    db = FakeDb(fail_group="financial")
+def test_a_failed_group_leaves_the_groups_after_it_to_run_on_its_connection() -> None:
+    # custom_json, the longest by the fixed weights, holds one connection while the other takes
+    # the rest in order: users, content, financial, network. financial failing leaves network to
+    # run after it, on the same connection once it rolled back.
+    db = FakeDb(fail_group="financial", group_seconds={**dict.fromkeys(GROUPS, 0.0), "custom_json": 0.3},
+                group_time_scale=1.0)
     with pytest.raises(FakeDbError, match="injected failure in financial"):
-        coordinator(db, parallelism=4).process(driver_conn(db), 101, 10100)
-    assert sorted(db.committed) == sorted(g for g in GROUPS if g not in ("financial", "network"))
-    assert not any(e.startswith("group network") for _, e in db.log)
+        coordinator(db, parallelism=2).process(driver_conn(db), 101, 10100)
+    assert sorted(db.committed) == sorted(g for g in GROUPS if g != "financial")
+    shares = _groups_by_connection(db, 101, 10100)
+    assert shares == [["custom_json"], ["users", "content", "financial", "network"]]
+    rest = next(n for n, e in db.log if e == "group users 101..10100")
+    events = [e for n, e in db.log if n == rest]
+    assert events.index("rollback financial") < events.index("group network 101..10100")
 
 
 def _groups_by_connection(db: FakeDb, first: int, last: int) -> list[list[str]]:
@@ -643,133 +650,139 @@ def _groups_by_connection(db: FakeDb, first: int, last: int) -> list[list[str]]:
 
 
 def _dealt(out: str, first: int) -> list[list[str]]:
-    """The groups each connection was dealt in the batch from `first`, as its phases line logs them."""
+    """The groups each connection ran in the batch from `first`, as its phases line logs them."""
     return sorted(next(r["connections"] for r in _batch_lines(out) if r["first_block"] == first))
 
 
-def test_groups_are_dealt_longest_first_by_the_last_batchs_seconds(capsys: pytest.CaptureFixture[str]) -> None:
-    # The first batch has no seconds to go by: the fixed weights, custom_json and users the two
-    # longest, each with a connection of its own until content joins users (and financial and
-    # network custom_json, which then has less). By the first batch's
-    # seconds custom_json alone takes longer than every other group together, so it gets a
-    # connection of its own.
-    db = FakeDb(group_seconds={"financial": 0.5, "users": 1.25, "content": 0.75, "custom_json": 9.5, "network": 0.25})
+def test_groups_are_taken_longest_first_by_the_last_batchs_seconds(capsys: pytest.CaptureFixture[str]) -> None:
+    # custom_json, the longest by the fixed weights and by the first batch's seconds, runs longer
+    # than every other group together, so the other connection takes those in the queue's order.
+    # The first batch has no seconds to go by: the fixed weights. By the first batch's seconds
+    # financial comes first.
+    db = FakeDb(group_seconds={"financial": 2.0, "users": 1.25, "content": 0.75, "custom_json": 9.5, "network": 0.25},
+                group_time_scale=0.03)
     c = coordinator(db, parallelism=2)
     c.process(driver_conn(db), 1, 10000)
     c.process(driver_conn(db), 10001, 20000)
 
     out = capsys.readouterr().out
-    assert _dealt(out, 1) == [["financial", "custom_json", "network"], ["users", "content"]]
+    assert _dealt(out, 1) == [["custom_json"], ["users", "content", "financial", "network"]]
     assert _dealt(out, 10001) == [["custom_json"], ["financial", "users", "content", "network"]]
 
 
 def test_a_group_without_seconds_in_the_last_batch_keeps_those_it_had_before(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    db = FakeDb(group_seconds={"financial": 1.0, "users": 0.125, "content": 2.0, "custom_json": 3.0, "network": 1.0})
+    db = FakeDb(group_seconds={"financial": 1.0, "users": 0.125, "content": 2.0, "custom_json": 6.0, "network": 1.0},
+                group_time_scale=0.05)
     c = coordinator(db, parallelism=2)
     c.process(driver_conn(db), 1, 10000)
     db.group_seconds = {**db.group_seconds, "users": None}
     c.process(driver_conn(db), 10001, 20000)
     c.process(driver_conn(db), 20001, 30000)
 
-    # By its first batch weight (5 s) users would take a connection of its own with financial.
-    assert _dealt(capsys.readouterr().out, 20001) == [["custom_json", "network"], ["financial", "users", "content"]]
+    # By its first batch weight (5 s) users would come first after custom_json.
+    assert _dealt(capsys.readouterr().out, 20001) == [["content", "financial", "network", "users"], ["custom_json"]]
 
 
-def _families(share: list[str]) -> list[str]:
-    return [g.rsplit("_", 1)[0] for g in share if g.rsplit("_", 1)[-1].isdigit()]
+# haf_stats_app.processor_groups() with four sharded groups, in call order.
+SHARDED_GROUPS = ["financial", "users_ops", *(f"{f}_{i}" for f in ("users", "votes", "content", "custom_json")
+                                              for i in range(4)), "network"]
 
 
-def _shards_apart(shares: list[list[str]]) -> bool:
-    """No connection holds two shards of a group while another holds fewer of it."""
-    families = {f for share in shares for f in _families(share)}
-    return all(max(counts) - min(counts) <= 1
-               for counts in ([_families(share).count(f) for share in shares] for f in families))
+def test_the_first_batch_is_taken_by_weight_not_call_order(capsys: pytest.CaptureFixture[str]) -> None:
+    # A group's weight split among its shards: financial 1.7 s, custom_json 1.6 s a shard, network
+    # 1.6 s, users 1.25 s, content 1.175 s and votes 0.9 s a shard, users_ops 0.3 s. financial
+    # holds one connection while the other takes the rest in the queue's order.
+    db = FakeDb(groups=list(SHARDED_GROUPS), group_seconds={**dict.fromkeys(SHARDED_GROUPS, 0.0), "financial": 0.3},
+                group_time_scale=1.0)
+    coordinator(db, parallelism=2).process(driver_conn(db), 1, 10000)
+
+    assert _dealt(capsys.readouterr().out, 1) == [[
+        *(f"custom_json_{i}" for i in range(4)), "network", *(f"users_{i}" for i in range(4)),
+        *(f"content_{i}" for i in range(4)), *(f"votes_{i}" for i in range(4)), "users_ops"], ["financial"]]
 
 
-# haf_stats_app.processor_groups() before votes and content had shards, at about the groups'
-# seconds past 55M on steem-20, the users shards even now that users_ops counts the batch's
-# operations, and content's 3.75 s split between votes and content (#188).
-PAST_55M_SECONDS: dict[str, float | None] = {
-    "financial": 1.75, "users_ops": 0.25, "users_0": 1.25, "users_1": 1.25, "users_2": 1.25, "users_3": 1.25,
-    "votes": 2.0, "content": 1.75, "custom_json_0": 1.5, "custom_json_1": 1.5, "custom_json_2": 1.5,
-    "custom_json_3": 1.5, "network": 1.5}
+def test_a_connection_held_by_a_long_group_takes_no_more_while_the_others_take_the_rest(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # By the fixed weights financial and network are the last two; financial runs far longer than
+    # its weight, so network goes to the other connection, not after financial, where a deal fixed
+    # by the weights would have put it.
+    seconds: dict[str, float | None] = {**dict.fromkeys(GROUPS, 0.0), "financial": 0.4}
+    db = FakeDb(group_seconds=seconds, group_time_scale=1.0)
+    coordinator(db, parallelism=2).process(driver_conn(db), 1, 10000)
+
+    shares = _dealt(capsys.readouterr().out, 1)
+    held = next(share for share in shares if "financial" in share)
+    assert held[-1] == "financial" and "network" not in held, shares
+    assert sorted(g for share in shares for g in share) == sorted(GROUPS)
 
 
-def test_the_first_batch_is_dealt_by_weight_not_call_order(capsys: pytest.CaptureFixture[str]) -> None:
-    # In call order, at seven connections, financial, votes, content and network would not each
-    # lead a connection. By the fixed weights votes, the longest group, gets a connection of its
-    # own.
-    db = FakeDb(groups=list(PAST_55M_SECONDS), group_seconds=PAST_55M_SECONDS)
-    coordinator(db, parallelism=7).process(driver_conn(db), 1, 10000)
+def test_a_groups_shards_run_at_once_on_connections_of_their_own() -> None:
+    # The shards wait until all four are running together: one connection taking two of them one
+    # after another would break the barrier.
+    groups = ["financial", *(f"users_{i}" for i in range(4)), "network"]
+    db = FakeDb(groups=groups, barrier=threading.Barrier(4, timeout=10), barrier_groups=groups[1:5])
+    coordinator(db, parallelism=4).process(driver_conn(db), 1, 10000)
 
-    first = _dealt(capsys.readouterr().out, 1)
-    assert ["votes"] in first
-    assert len(first) == 7 and _shards_apart(first), first
-
-
-def test_shards_are_dealt_apart_before_load(capsys: pytest.CaptureFixture[str]) -> None:
-    # Longest first by load alone, every shard would go beside financial or users_ops, away from
-    # votes: two shards of a group on a connection while votes' has none.
-    db = FakeDb(groups=list(PAST_55M_SECONDS), group_seconds=PAST_55M_SECONDS)
-    c = coordinator(db, parallelism=8)
-    c.process(driver_conn(db), 1, 10000)
-    c.process(driver_conn(db), 10001, 20000)
-
-    second = _dealt(capsys.readouterr().out, 10001)
-    assert sorted(g for share in second for g in share) == sorted(PAST_55M_SECONDS)
-    assert ["votes"] in second and ["content"] in second
-    assert _shards_apart(second), second
-    assert max(sum(PAST_55M_SECONDS[g] or 0.0 for g in share) for share in second) == 2.75
-
-    seconds: dict[str, float | None] = {"long": 10.0, **{f"{f}_{i}": 0.5 for f in ("users", "custom_json") for i in range(4)}}
-    db = FakeDb(groups=list(seconds), group_seconds=seconds)
-    c = coordinator(db, parallelism=4)
-    c.process(driver_conn(db), 1, 10000)
-    c.process(driver_conn(db), 10001, 20000)
-    assert _dealt(capsys.readouterr().out, 10001) == sorted([
-        ["long", "users_3", "custom_json_3"], ["users_0", "custom_json_0"],
-        ["users_1", "custom_json_1"], ["users_2", "custom_json_2"]])
+    assert sorted(db.committed) == sorted(groups)
+    assert all(sum(g.startswith("users_") for g in share) == 1 for share in _groups_by_connection(db, 1, 10000))
 
 
-# haf_stats_app.processor_groups() with four sharded groups, at about each shard's seconds at 62.7M
-# on steem-20: votes' 3.6 s and content's 4.7 s split four ways.
-PAST_60M_SECONDS: dict[str, float | None] = {
-    "financial": 2.75, "users_ops": 0.25, **{f"users_{i}": 1.5 for i in range(4)},
-    **{f"votes_{i}": 1.0 for i in range(4)}, **{f"content_{i}": 1.25 for i in range(4)},
-    **{f"custom_json_{i}": 1.5 for i in range(4)}, "network": 1.5}
+# Each group's mean seconds per batch on steem-20 at 64-76M (P=7, #199): 15.5 s a batch together,
+# financial the longest at 1.95 s.
+PAST_64M_SECONDS: dict[str, float] = {
+    "financial": 1.95, "users_ops": 0.25, **{f"users_{i}": 0.9 for i in range(4)},
+    **{f"votes_{i}": 0.5 for i in range(4)}, **{f"content_{i}": 0.6 for i in range(4)},
+    **{f"custom_json_{i}": 0.8 for i in range(4)}, "network": 1.5, "community_registry": 0.6}
 
 
-def test_four_sharded_groups_are_dealt_apart(capsys: pytest.CaptureFixture[str]) -> None:
-    # Every family's four shards on four connections, by the fixed weights and by the last batch's
-    # seconds; financial, the longest group, beside the one shard that has no other connection left.
-    db = FakeDb(groups=list(PAST_60M_SECONDS), group_seconds=PAST_60M_SECONDS)
+def _noisy_batches(count: int, seed: int) -> list[dict[str, float | None]]:
+    """`count` batches' group seconds about PAST_64M_SECONDS, each a log-normal draw (sigma 0.3)
+    about its group's mean: a group's time changes by a median 28% from one batch to the next."""
+    rng = random.Random(seed)
+    return [{g: mean * rng.lognormvariate(0.0, 0.3) for g, mean in PAST_64M_SECONDS.items()} for _ in range(count)]
+
+
+def _busiest(shares: Sequence[Sequence[str]], seconds: dict[str, float | None]) -> float:
+    return max(sum(seconds[g] or 0.0 for g in share) for share in shares)
+
+
+def _deal_by(estimates: dict[str, float | None], workers: int) -> list[list[str]]:
+    """The groups dealt to `workers` connections before the batch: longest estimate first, each
+    to the connection whose estimates add up to the least so far."""
+    shares: list[list[str]] = [[] for _ in range(workers)]
+    loads = [0.0] * workers
+    for group in sorted(estimates, key=lambda g: -(estimates[g] or 0.0)):
+        i = min(range(workers), key=loads.__getitem__)
+        shares[i].append(group)
+        loads[i] += estimates[group] or 0.0
+    return shares
+
+
+def test_groups_taken_as_connections_free_up_load_the_busiest_connection_near_the_best_deal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Each group runs its batch's seconds (scaled down) on its connection. Over the batches after
+    # the first, the busiest connection's mean load must be within 10% of the best deal of each
+    # batch's own seconds, and below a deal fixed by the last batch's.
+    batches = _noisy_batches(41, seed=199)
+    db = FakeDb(groups=list(PAST_64M_SECONDS), group_time_scale=0.02)
     c = coordinator(db, parallelism=7)
-    c.process(driver_conn(db), 1, 10000)
-    c.process(driver_conn(db), 10001, 20000)
+    for i, seconds in enumerate(batches):
+        db.group_seconds = seconds
+        c.process(driver_conn(db), i * 10000 + 1, (i + 1) * 10000)
 
-    out = capsys.readouterr().out
-    for first in (1, 10001):
-        shares = _dealt(out, first)
-        assert sorted(g for share in shares for g in share) == sorted(PAST_60M_SECONDS)
-        assert len(shares) == 7
-        assert all(max(Counter(_families(share)).values(), default=0) == 1 for share in shares), shares
-    second = _dealt(out, 10001)
-    assert ["financial", "content_3"] in second
-    assert max(sum(PAST_60M_SECONDS[g] or 0.0 for g in share) for share in second) == 4.0
-
-
-@pytest.mark.parametrize("parallelism", range(1, 13))
-@pytest.mark.parametrize("groups", [list(PAST_55M_SECONDS), list(PAST_60M_SECONDS)])
-def test_shards_outnumbering_the_connections_are_spread_evenly(parallelism: int, groups: list[str]) -> None:
-    rng = random.Random(parallelism)
-    for _ in range(20):
-        seconds = {g: rng.uniform(0.0, 5.0) for g in groups}
-        shares = parallel._deal(groups, min(parallelism, len(groups)), seconds)
-        assert sorted(g for share in shares for g in share) == sorted(groups)
-        assert _shards_apart(shares), (seconds, shares)
-        assert all(share == sorted(share, key=groups.index) for share in shares)
+    records = _batch_lines(capsys.readouterr().out)
+    assert len(records) == len(batches)
+    taken = [_busiest(r["connections"], batches[i]) for i, r in enumerate(records) if i > 0]
+    oracle = [_busiest(_deal_by(batches[i], 7), batches[i]) for i in range(1, len(batches))]
+    static = [_busiest(_deal_by(batches[i - 1], 7), batches[i]) for i in range(1, len(batches))]
+    mean_taken, mean_oracle, mean_static = (sum(v) / len(v) for v in (taken, oracle, static))
+    assert all(len(r["connections"]) <= 7 for r in records)
+    assert mean_taken <= 1.1 * mean_oracle, (mean_taken, mean_oracle, mean_static)
+    assert mean_taken < mean_static, (mean_taken, mean_oracle, mean_static)
 
 
 def test_a_failed_staging_step_runs_no_group_and_does_not_finish_the_batch() -> None:
@@ -1125,11 +1138,9 @@ def test_every_massive_batch_reports_its_phases_and_group_times(capsys: pytest.C
         assert record["group_seconds"] == seconds
         assert record["critical"] == "custom_json"
         assert isinstance(record["stage_seconds"], float) and 0 <= record["stage_seconds"] < 9.5
-        # Each connection runs its share in the order logged (a connection the fake frees early
-        # may run another share after it).
-        ran = _groups_by_connection(db, record["first_block"], record["last_block"])
+        # Each connection's groups, in the order it ran them.
+        assert sorted(record["connections"]) == _groups_by_connection(db, record["first_block"], record["last_block"])
         assert sorted(g for share in record["connections"] for g in share) == sorted(GROUPS)
-        assert all(any(share == [g for g in groups if g in share] for groups in ran) for share in record["connections"])
     # The first batch staged its own range before its groups, so the phase it waited in holds it.
     assert records[0]["stage_seconds"] <= records[0]["seconds"]["staging"]
 

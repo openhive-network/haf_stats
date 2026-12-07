@@ -35,11 +35,11 @@
 #             account_vote_daily row in that batch, so that the content shards commit the batch's
 #             posts without all its votes, and the content_2 shard of the content group once, on
 #             its first account_content_daily row in that batch, so that the content rollup waits for
-#             it with the other shards' contributions committed. The driver must stop on one of them (a group dealt after a failed one on its
-#             connection does not run) with the context before that batch, the batch's four
+#             it with the other shards' contributions committed. The driver must stop on one of them (a failed group leaves the
+#             other groups to run) with the context before that batch, the batch's four
 #             shared stages committed (they are staged before any group starts, while the batch
 #             before it runs or right before its own groups) and the other groups' progress
-#             rows committed for it, each group's that shared no connection with a failed one. Then the
+#             rows committed for it, every group's but the failed ones'. Then the
 #             triggers are dropped, the network and users_ops groups and the custom_json_1,
 #             users_1, users_3, votes_1 and content_2 shards apply the first half of the
 #             batch on their own, as a delivery of the batch cut short would have left them, which
@@ -89,8 +89,8 @@
 #             every shard's, community_registry what content_0 had), and the sync resumes it. Its tables are compared but for the
 #             rollups those installs refresh (install_rollups below).
 #
-# In every haf_stats_batch_phases line of the parallel, serial and migrate logs, no worker connection may
-# have been dealt two shards of one group while another was dealt none of it.
+# In every haf_stats_batch_phases line of the parallel, serial and migrate logs, the worker connections
+# must have run every processor group once, on at most four connections.
 #
 # The four run at once, each on its own clone, its output kept in OUT_DIR/<name>.out and
 # printed once all four are done. Then every haf_stats table's checksum
@@ -222,8 +222,8 @@ sync_single() {
     psql "$haf_url/$single" -X -At -v ON_ERROR_STOP=1 -f "$here/ci_table_checksums.sql" > "$out/single.checksums"
 }
 
-# LOG: every batch's dealing in its haf_stats_batch_phases lines keeps the shards of a group
-# (<group>_<i>) apart: no connection holds two of them while another holds none.
+# LOG: in every batch's haf_stats_batch_phases line the worker connections ran each group its
+# group_seconds reports once, on at most four connections.
 check_dealing() {
     /usr/bin/python3 - "$1" <<'PY'
 import json, re, sys
@@ -232,18 +232,17 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     m = re.search(r"haf_stats_batch_phases (\{.*\})\s*$", line)
     if not m:
         continue
-    shares = json.loads(m.group(1))["connections"]
+    record = json.loads(m.group(1))
+    shares = record["connections"]
     batches += 1
-    families = {g.rsplit("_", 1)[0] for share in shares for g in share if re.search(r"_\d+$", g)}
-    for family in families:
-        counts = [sum(1 for g in share if re.fullmatch(re.escape(family) + r"_\d+", g)) for share in shares]
-        if max(counts) - min(counts) > 1:
-            bad += 1
-            print(f"FAIL: {family} shards dealt {counts} across connections {shares}")
+    ran = sorted(g for share in shares for g in share)
+    if ran != sorted(record["group_seconds"]) or len(shares) > 4:
+        bad += 1
+        print(f"FAIL: blocks {record['first_block']}..{record['last_block']}: connections {shares} for groups {sorted(record['group_seconds'])}")
 if batches == 0 or bad:
-    print(f"FAIL: {bad} unevenly dealt groups in {batches} batches")
+    print(f"FAIL: {bad} batches whose connections did not run each group once in {batches} batches")
     sys.exit(1)
-print(f"{batches} batches dealt every group's shards apart")
+print(f"{batches} batches ran each group once")
 PY
 }
 
@@ -462,8 +461,6 @@ fail_and_resume() {
                       CROSS JOIN hafd.blocks AS b WHERE f.daily_table = 'active_users_daily' AND b.num = 1")" = t ] \
             || { echo "FAIL: $name: the daily retentions held beside later batches did not move the window once released"; return 1; }
     fi
-    # A group dealt after a failed one on its connection does not run, which leaves it as its own
-    # failure would: without a progress row for the batch, as the counts below require.
     grep -q "ci: injected \(network group\|custom_json_1 shard\|users_1 shard\|users_3 shard\|users_ops group\|votes_1 shard\|content_2 shard\) failure" "$log" \
         || { echo "FAIL: $name: the parallel sync stopped, but not on an injected failure:"; tail -40 "$log"; return 1; }
     state="$(q "$db" "
@@ -489,18 +486,18 @@ fail_and_resume() {
     [ "$context" = "$at" ] || { echo "FAIL: $name: the HAF context ($context) moved apart from app_status ($at)"; return 1; }
     [ "$rows" -ge 1 ] && [ "$rows" = "$continuing" ] && [ "$network" = 0 ] && [ "$shard" = 0 ] && [ "$users_shard" = 0 ] && [ "$users_last" = 0 ] && [ "$votes" = 0 ] \
         || { echo "FAIL: $name: expected the other groups' progress rows for the failed batch, and none for network, custom_json_1, users_1, users_3, users_ops, votes_1 or content_2"; return 1; }
-    # The groups are dealt by the last batch's seconds, so which share a connection with a failed
-    # one varies: the driver logs each failed connection's groups. Every other group, shards of
-    # the failed groups' groups among them, must have committed the batch on its own.
-    failed_shares="$(grep -o "processor groups [a-z0-9_, ]*, blocks $((at + 1))\.\.$batch_end, failed" "$log" \
+    # A failed group leaves the other groups to run: the driver logs each failed group. Every
+    # other group, shards of the failed groups' groups among them, must have committed the batch
+    # on its own.
+    failed_groups="$(grep -o "processor groups [a-z0-9_, ]*, blocks $((at + 1))\.\.$batch_end, failed" "$log" \
                      | sed 's/^processor groups //; s/, blocks .*//' | tr -d ' ' | paste -sd, -)"
     missing="$(q "$db" "SELECT string_agg(g, ', ') FROM unnest(haf_stats_app.processor_groups()) AS g
-                       WHERE g <> ALL('{$failed_shares}'::TEXT [])
+                       WHERE g <> ALL('{$failed_groups}'::TEXT [])
                          AND NOT EXISTS (SELECT FROM haf_stats_app.processor_group_progress AS p
                                          WHERE p.group_name = g AND p.first_block = $((at + 1)))")" || return 1
-    echo "$name: the failed connections ran $failed_shares"
-    [ -n "$failed_shares" ] && [ -z "$missing" ] \
-        || { echo "FAIL: $name: no progress row for $missing, which shared no connection with a failed group"; return 1; }
+    echo "$name: the failed groups were $failed_groups"
+    [ -n "$failed_groups" ] && [ -z "$missing" ] \
+        || { echo "FAIL: $name: no progress row for $missing, which did not fail"; return 1; }
     staged="$(q "$db" "SELECT COUNT(*) FROM haf_stats_app.shared_batch_marker
                        WHERE first_block = $((at + 1)) AND last_block = $batch_end
                          AND stage = ANY(haf_stats_app.shared_batch_group_stages())")" || return 1

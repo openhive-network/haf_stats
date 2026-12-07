@@ -13,14 +13,15 @@ Here, for one range:
     haf_stats_app.shared_batch_stage_levels(), in level order (or, once split, in the chains
     below), each in a transaction of its own that commits the staged rows
     (haf_stats_app.stage_shared_batch, db/process_block_range.sql, "Shared batch staging"). Then
-    the processor groups (haf_stats_app.processor_groups()) are dealt out to at most
-    HAF_STATS_SYNC_PARALLELISM worker connections (see "Dealing the groups" below), which run at
-    once; a connection runs its groups one after another, each in a transaction of its own that
-    reads the shared staging and commits the group's writes with its progress row
+    the processor groups (haf_stats_app.processor_groups()) are taken by at most
+    HAF_STATS_SYNC_PARALLELISM worker connections (see "Taking the groups" below), which run at
+    once; a connection runs the groups it takes one after another, each in a transaction of its
+    own that reads the shared staging and commits the group's writes with its progress row
     (haf_stats_app.process_processor_group). Once every
     group has committed, haf_stats_app.finish_parallel_range runs in the driver's transaction and
-    the driver commits. If a staging step or a group fails, the steps and groups after it on its
-    connection do not run, the first failure is raised once every connection has finished, the
+    the driver commits. If a staging step fails, the steps after it on its connection do not run;
+    a failed group leaves the other groups to run. The first failure is raised once every
+    connection has finished, the
     driver rolls its transaction back, and the context stays before the range: the range is
     delivered again, the staging steps that committed are reused and the groups that committed
     skip it. Staging cannot run in the driver's transaction: the groups could not read it before
@@ -50,11 +51,12 @@ so process_blocks, which runs the range's own, finds them committed. When the dr
 does once it reaches --stop-at-block, the retentions still running are waited for, and if any of
 them failed each is logged and the process exits with status 1, whatever the driver returned.
 
-A worker connection gets everything it runs for a batch in one round trip: the staging, or its
-share of the groups, as one query string of BEGIN; SELECT ...; COMMIT blocks, on a connection in
-autocommit mode. So a batch staged ahead waits on three round trips in a row -- begin, groups and
-finish -- and one that was not on four, staging before the groups, which is what it costs where
-a round trip to the server is slow.
+A worker connection gets the staging it runs for a batch in one round trip, as one query string
+of BEGIN; SELECT ...; COMMIT blocks, on a connection in autocommit mode, and each group it takes
+in a round trip of its own. So a batch staged ahead waits on begin, the groups and finish, and
+one that was not on the staging before the groups too; each connection adds a round trip per
+group it takes after its first, about three in all at 20 groups on 7 connections, which is what
+taking the groups as connections free up costs where a round trip to the server is slow.
 
 So a worker connection is never idle inside a transaction: the server runs a round trip's BEGIN
 blocks back to back, and a failed one is rolled back at once. The driver's connection is: its
@@ -108,7 +110,7 @@ batch's ops parts copied its ops from: "haf_stage" when HAF's shared operation s
 covered the batch as it was staged, "own" (hafd.operations) otherwise; every reader reads the
 slot's copy either way (db/process_block_range.sql, "Shared batch staging"). An ops part that
 finds HAF's stage gone since then copies its sub-range from hafd.operations, and its INFO line
-says so. "connections" holds the groups each worker connection was dealt, in the order it ran them.
+says so. "connections" holds the groups each worker connection ran, in the order it ran them.
 "group_seconds" each group's time on its worker connection (its
 haf_stats_app.processor_group_progress row, as finish_parallel_range returns them; a group that
 applied the batch in an earlier delivery reports that delivery's). A batch staged ahead takes the longer of its groups and the next
@@ -117,20 +119,20 @@ haf_stats.processor_timings on, the staging ahead also logs its steps' timings u
 staged, which may be a range the driver never delivers. scripts/processor_timings_report.py reads
 both.
 
-Dealing the groups: each batch's groups are dealt by the seconds each took in the last batch that
-reported them, longest first. A group no batch has reported yet, as every group of the first, goes
-by a fixed weight (_FIRST_BATCH_SECONDS: about what each took per 10k-block batch past 55M on
-steem-20, a group's split evenly among its shards), never by call order, which put financial,
-content and network on one connection (#190). A shard is named <group>_<i>
-(haf_stats_app.sharded_groups(): users, votes, content and custom_json), and two shards of one
-group never share a
-connection while another connection has none of that group: each group goes to a connection with
-the fewest shards of its own group so far, so with more shards than connections the extra ones
-spread one per connection, and among those to the one whose groups so far add up to the least time,
-then the one with the fewest groups. Keeping shards apart comes before load because a group's
-shards are as long as each other: two on one connection run one after another, which is the time
-the split was to save, while another connection waits for them with less (#190). Each connection
-runs its groups in call order.
+Taking the groups: each batch's groups wait in one queue, longest first by the seconds each took
+in the last batch that reported them, and each worker connection takes the next group as soon as
+it is free. A group no batch has reported yet, as every group of the first, goes by a fixed weight
+(_FIRST_BATCH_SECONDS: about what each took per 10k-block batch past 55M on steem-20, a group's
+split evenly among its shards), never by call order, which put financial, content and network on
+one connection (#190). A group's time changes by a median 29% from one batch to the next (on
+steem-20 at 64-76M), so a deal fixed before the batch by the last batch's times put a busiest
+connection 0.8 s over the best deal of the batch's own times, 3.2 s against 2.45 s; taken as
+connections free up, a group that runs long only delays the groups its own connection would have
+taken, which the others take instead (#199). A shard is named <group>_<i>
+(haf_stats_app.sharded_groups(): users, votes, content and custom_json); a group's shards are as
+long as each other, so they are next to each other in the queue and start on connections of their
+own, and two of them run one after another on one connection only once every other connection is
+busy too, never while another waits for them with less (#190).
 
 The worker connections use the driver's connection parameters (conn.get_dsn_parameters(), so
 the same application_name the rebuild scripts look for) and the password the driver's
@@ -368,8 +370,7 @@ class ParallelCoordinator:
         self._ahead = self._executor.submit(
             self._stage_ahead, params, self._stage_phases(), last_block + 1, last_block + self._batch_blocks
         )
-        shares = _deal(self._groups, self._workers, self._group_seconds)
-        self._run_at_once(params, "processor groups", _GROUP_SQL, shares, first_block, last_block)
+        shares = self._run_groups(params, _longest_first(self._groups, self._group_seconds), first_block, last_block)
         self._retentions.append(self._retention.submit(self._run_retention, params, first_block, last_block))
         finish_started = time.monotonic()
         cur.execute("SELECT haf_stats_app.finish_parallel_range(%s, %s)", (first_block, last_block))
@@ -413,6 +414,55 @@ class ParallelCoordinator:
             self._executor.submit(self._run_on_worker, params, kind, sql, names, first_block, last_block, check)
             for names in shares
         ])
+
+    def _run_groups(
+        self, params: Mapping[str, str], groups: Sequence[str], first_block: int, last_block: int
+    ) -> list[list[str]]:
+        """Each of `groups` for the range, committed on its own, taken in order by the worker
+        connections, each taking the next as soon as it is free. Returns the groups each connection
+        ran, in the order it ran them; once every group has run, the first connection's first
+        failure, in connection order, if any failed."""
+        if self._executor is None:
+            raise RuntimeError("the coordinator has no executor")
+        pending: queue.SimpleQueue[str] = queue.SimpleQueue()
+        for group in groups:
+            pending.put(group)
+        ran = _results([
+            self._executor.submit(self._take_groups, params, pending, first_block, last_block)
+            for _ in range(self._workers)
+        ])
+        return [share for share in ran if share]
+
+    def _take_groups(
+        self, params: Mapping[str, str], pending: queue.SimpleQueue[str], first_block: int, last_block: int
+    ) -> list[str]:
+        """Groups from `pending` for the range, one after another on one worker connection, each in
+        a round trip of its own, until none is left; the groups it took, in order. A failed group
+        does not stop it: its first failure is raised once `pending` is empty. A connection that
+        could not roll back is replaced."""
+        ran: list[str] = []
+        failure: Exception | None = None
+        kept: list[_Connection] = []
+        try:
+            while True:
+                try:
+                    group = pending.get_nowait()
+                except queue.Empty:
+                    break
+                ran.append(group)
+                try:
+                    worker = kept.pop() if kept else self._idle_or_new(params, "processor groups")
+                    self._send(worker, kept.append, "processor groups", f"{group}, blocks {first_block}..{last_block}",
+                               f"BEGIN; {_GROUP_SQL}; COMMIT", [group, first_block, last_block], fetch=False)
+                except self._db_error as e:
+                    if failure is None:
+                        failure = e
+        finally:
+            for worker in kept:
+                self._idle.put(worker)
+        if failure is not None:
+            raise failure
+        return ran
 
     def _stage_phases(self) -> list[list[_Chain]]:
         """The staging's phases, one after another, each the chains run at once. All the steps in
@@ -582,10 +632,7 @@ class ParallelCoordinator:
     ) -> Any:
         """`sql` for each name and the range, each committed on its own; then `check`, given the
         range, whose value is returned (None without one)."""
-        try:
-            worker = self._idle.get_nowait()
-        except queue.Empty:
-            worker = self._open_worker(params, kind)
+        worker = self._idle_or_new(params, kind)
         # One query string, so one round trip. A statement that fails leaves its BEGIN block
         # aborted and the server skips the rest of the string; the blocks before it stay
         # committed.
@@ -627,6 +674,12 @@ class ParallelCoordinator:
             else:
                 self._close(worker)
         return result
+
+    def _idle_or_new(self, params: Mapping[str, str], kind: str) -> _Connection:
+        try:
+            return self._idle.get_nowait()
+        except queue.Empty:
+            return self._open_worker(params, kind)
 
     def _open_worker(self, params: Mapping[str, str], kind: str) -> _Connection:
         """A new worker connection in autocommit mode, holding HAF's shared lock on haf_stats."""
@@ -721,20 +774,10 @@ def _first_batch_seconds(groups: Sequence[str]) -> dict[str, float]:
     return {g: _FIRST_BATCH_SECONDS.get(_family(g), _UNKNOWN_GROUP_SECONDS) / shards[_family(g)] for g in groups}
 
 
-def _deal(groups: Sequence[str], workers: int, seconds: Mapping[str, float]) -> list[list[str]]:
-    """`groups` dealt out to `workers` connections by their `seconds`, each connection's in call
-    order: longest first, each to a connection with the fewest of its group's shards so far, among
-    those the one with the least time so far, then the fewest groups, then the lowest index."""
+def _longest_first(groups: Sequence[str], seconds: Mapping[str, float]) -> list[str]:
+    """`groups` by their `seconds`, longest first; groups as long as each other in call order."""
     order = {g: i for i, g in enumerate(groups)}
-    shares: list[list[str]] = [[] for _ in range(workers)]
-    loads = [0.0] * workers
-    for group in sorted(groups, key=lambda g: (-seconds[g], order[g])):
-        family = _family(group)
-        i = min(range(workers), key=lambda k: (
-            sum(_family(g) == family for g in shares[k]), loads[k], len(shares[k]), k))
-        shares[i].append(group)
-        loads[i] += seconds[group]
-    return [sorted(share, key=order.__getitem__) for share in shares if share]
+    return sorted(groups, key=lambda g: (-seconds[g], order[g]))
 
 
 def _critical(stage_seconds: float, group_seconds: Mapping[str, float | None]) -> str:
