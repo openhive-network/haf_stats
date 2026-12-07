@@ -439,11 +439,14 @@ def test_a_range_not_staged_ahead_is_staged_before_its_groups(second: tuple[int,
     c.process(driver_conn(db), *second)
 
     blocks = f"{second[0]}..{second[1]}"
-    batch = db.log[begin:]
-    staged = [i for i, (_, e) in enumerate(batch) if e.startswith("stage ") and e.endswith(f" {blocks}")]
-    first_group = min(i for i, (_, e) in enumerate(batch) if e.startswith("group "))
-    assert len(staged) == len(STAGE_STEPS) and max(staged) < first_group
-    assert ("driver", f"finish {blocks}") in batch
+    # The staging ahead may still be running when the first batch returns, so its steps are
+    # counted over the whole log: the range staged ahead is staged twice, once ahead (staging
+    # nothing) and once by the batch itself, and every step of both before the batch's groups.
+    staged = [i for i, (_, e) in enumerate(db.log) if e.startswith("stage ") and e.endswith(f" {blocks}")]
+    first_group = min(i for i, (_, e) in enumerate(db.log) if i >= begin and e.startswith("group "))
+    stagings = 2 if second == (10001, 20000) else 1
+    assert len(staged) == stagings * len(STAGE_STEPS) and max(staged) < first_group
+    assert ("driver", f"finish {blocks}") in db.log[begin:]
 
 
 def test_the_range_staged_ahead_is_as_long_as_the_longest_batch() -> None:
