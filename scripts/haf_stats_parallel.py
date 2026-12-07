@@ -63,8 +63,8 @@ slowest part takes. A server's idle_in_transaction_session_timeout (60 s in haf_
 it there, and the range would be rolled back and delivered again (#181). So the first round trip
 of a range sets it to 0 for the driver's transaction only (SET LOCAL), beside begin_parallel_range.
 
-Once staging a batch took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it does in the
-dense blocks from about 57M on, the next staging is split instead: the first level's steps (the
+Once staging a batch in one share took HAF_STATS_SPLIT_STAGING_SECONDS (default 2) or longer, as it
+does in the dense blocks from about 57M on, the stagings after it are split instead: the first level's steps (the
 slot) at once, then the chains of haf_stats_app.shared_batch_stage_chains() at once, each a round
 trip per level -- ops part k, then the ops stage's index step k and the parts k of authored_ops
 (which loads the content ops' part k too, #196) and exact_rc, which read only ops part k's
@@ -77,6 +77,13 @@ others return at once. It holds a connection for each step running at once: at m
 chain, the 24 steps of the last level of haf_stats_app.shared_batch_ops_parts()'s eight chains.
 Each step still commits on its own, so a failed step leaves the steps that committed, on its connection or another, to be reused when the range is
 staged again; the steps after it in its chain do not run, those of the other chains do. The value is a number of seconds; 0 splits every staging.
+
+What decides is how long the last staging in one share took, never a split one's time: a split
+staging of a dense batch takes well under the threshold (1.5 s at 76-84M), and judging by it would
+stage the next batch in one share again, at 5.4 s, every other batch (#198). Staging stays split
+while the last staging in one share took the threshold or longer. Only once 16 split stagings in a
+row each took under a quarter of the threshold is the next one staged in one share, to measure it
+again: it stays so while that is quick, and splits again, for at least another 16, while it is not.
 
 Each batch writes one line with the wall time of each of those four phases, as the driver
 measures the range processor's ("processed in"), and what bounds them:
@@ -163,6 +170,9 @@ SPLIT_STAGING_ENV = "HAF_STATS_SPLIT_STAGING_SECONDS"
 # Well above the gate's staging (a few tenths of a second a batch, where a round trip takes about
 # 0.14 s), well below the dense era's (8-13 s on steem-20 at 57-70M).
 _SPLIT_STAGING_SECONDS = 2.0
+# Split stagings in a row, each under a quarter of the threshold, before one staging in one share
+# measures again what that takes.
+_QUICK_SPLITS_BEFORE_REMEASURE = 16
 
 # The processor session's half of HAF's application lock, shared with the legacy loop.
 SESSION_LOCK_SQL = (Path(__file__).resolve().parent.parent / "db" / "legacy_loop_lock.sql").read_text(encoding="utf-8")
@@ -207,6 +217,32 @@ class _Staged(NamedTuple):
     level_seconds: tuple[float, ...]
     # For a split staging, each chain's round trips' seconds, in chain order; empty otherwise.
     chain_seconds: tuple[tuple[float, ...], ...]
+    split: bool
+
+
+class _SplitDecision:
+    """Whether to split the next staging, from how long the last staging in one share took; see
+    the module docstring. Before any staging, the first is staged in one share unless the
+    threshold is 0."""
+
+    def __init__(self, threshold: float) -> None:
+        self._threshold = threshold
+        self._unsplit_seconds = 0.0
+        self._quick_splits = 0
+
+    def split(self) -> bool:
+        return (self._unsplit_seconds >= self._threshold
+                and self._quick_splits < _QUICK_SPLITS_BEFORE_REMEASURE)
+
+    def record(self, seconds: float, split: bool) -> None:
+        """A staging took `seconds`, split or in one share."""
+        if not split:
+            self._unsplit_seconds = seconds
+            self._quick_splits = 0
+        elif seconds < self._threshold / 4:
+            self._quick_splits += 1
+        else:
+            self._quick_splits = 0
 
 
 class _ConnectionInfo(Protocol):
@@ -259,7 +295,7 @@ def split_staging_seconds_from_env(environ: Mapping[str, str] = os.environ) -> f
 class ParallelCoordinator:
     """Runs a range's processor groups on up to `parallelism` connections of its own, and stages
     the next range ahead on one more, or on one per step of a staging level once staging a batch
-    took `split_staging_seconds` or longer. The batches' daily retentions run on one more.
+    in one share took `split_staging_seconds` or longer. The batches' daily retentions run on one more.
 
     `connect` opens a worker connection from libpq connection parameters given as keyword
     arguments (psycopg2.connect); `db_error` is the base class of what its connections raise
@@ -278,7 +314,7 @@ class ParallelCoordinator:
         if split_staging_seconds < 0:
             raise ValueError(f"split_staging_seconds must be 0 or more, not {split_staging_seconds}")
         self._parallelism = parallelism
-        self._split_staging_seconds = split_staging_seconds
+        self._split = _SplitDecision(split_staging_seconds)
         self._connect = connect
         self._db_error = db_error
         self._idle: queue.SimpleQueue[_Connection] = queue.SimpleQueue()
@@ -289,8 +325,6 @@ class ParallelCoordinator:
         self._group_seconds: dict[str, float] = {}
         self._stage_levels: list[list[str]] | None = None
         self._stage_chains: list[list[list[str]]] | None = None
-        # How long staging the last batch took.
-        self._stage_seconds = 0.0
         self._out_lock = threading.Lock()
         self._batch_blocks = 0
         self._ahead: Future[_Staged | None] | None = None
@@ -317,15 +351,18 @@ class ParallelCoordinator:
         if staged_ahead is not None and (staged_ahead.first_block, staged_ahead.last_block) == (first_block, last_block):
             stage_seconds, level_seconds = staged_ahead.seconds, staged_ahead.level_seconds
             chain_seconds, ops_source = staged_ahead.chain_seconds, staged_ahead.ops_source
+            split = staged_ahead.split
         else:
             own_staging_started = time.monotonic()
+            phases = self._stage_phases()
             staged_source, level_seconds, chain_seconds = self._stage(
-                params, "batch staging steps", self._stage_phases(), first_block, last_block, check=_STAGED_SQL
+                params, "batch staging steps", phases, first_block, last_block, check=_STAGED_SQL
             )
             stage_seconds = time.monotonic() - own_staging_started
+            split = len(phases) > 1
             # A range the staging did not complete is staged by each group for itself.
             ops_source = staged_source or "own"
-        self._stage_seconds = stage_seconds
+        self._split.record(stage_seconds, split)
         groups_started = time.monotonic()
         self._batch_blocks = max(self._batch_blocks, last_block - first_block + 1)
         self._ahead = self._executor.submit(
@@ -379,11 +416,11 @@ class ParallelCoordinator:
 
     def _stage_phases(self) -> list[list[_Chain]]:
         """The staging's phases, one after another, each the chains run at once. All the steps in
-        one share while the last batch's staging was quick; otherwise the first level's steps,
-        then the chains, each a round trip per level and a share per step."""
+        one share unless _SplitDecision splits it; otherwise the first level's steps, then the
+        chains, each a round trip per level and a share per step."""
         if self._stage_levels is None or self._stage_chains is None:
             raise RuntimeError("the coordinator has no staging steps")
-        if self._stage_seconds < self._split_staging_seconds:
+        if not self._split.split():
             return [[[[[step for level in self._stage_levels for step in level]]]]]
         first_level: _Chain = [[[step] for step in self._stage_levels[0]]]
         return [[first_level], [[[[step] for step in level] for level in chain] for chain in self._stage_chains]]
@@ -525,7 +562,8 @@ class ParallelCoordinator:
         )
         if ops_source is None:
             return None
-        return _Staged(first_block, last_block, ops_source, time.monotonic() - started, level_seconds, chain_seconds)
+        return _Staged(first_block, last_block, ops_source, time.monotonic() - started, level_seconds, chain_seconds,
+                       len(phases) > 1)
 
     @staticmethod
     def _begin(cur: _Cursor, first_block: int, last_block: int) -> bool:

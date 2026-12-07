@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -1204,6 +1205,54 @@ def test_a_live_batch_reports_no_phases(capsys: pytest.CaptureFixture[str]) -> N
     db = FakeDb(massive=False)
     coordinator(db).process(driver_conn(db), 5000001, 5000001)
     assert "haf_stats_batch_phases" not in capsys.readouterr().out
+
+
+def test_a_quick_split_staging_keeps_the_next_staging_split(capsys: pytest.CaptureFixture[str]) -> None:
+    # Staged in one share, the four ops parts take 0.2 s, over the threshold; split, about 0.05 s,
+    # under it but not under a quarter of it. Every staging after the first stays split.
+    db = FakeDb(stage_delay=0.05)
+    c = coordinator(db, split_staging_seconds=0.15)
+    for first_block in range(1, 50001, 10000):
+        c.process(driver_conn(db), first_block, first_block + 9999)
+
+    first, *after = _batch_lines(capsys.readouterr().out)
+    assert first["stage_chain_seconds"] == [] and first["stage_seconds"] >= 0.15
+    assert all(record["stage_chain_seconds"] for record in after), "a staging after a split one was not split"
+
+
+def _replay(threshold: float, timings: Sequence[tuple[float, float]], batches: int) -> str:
+    """Each staging's kind -- "S" split, "u" in one share -- over `batches` stagings, each taking
+    the first of `timings` (split seconds, unsplit seconds) when split, the second when not; one
+    pair per staging, the last repeated."""
+    decision = parallel._SplitDecision(threshold)
+    kinds = ""
+    for i in range(batches):
+        split_seconds, unsplit_seconds = timings[min(i, len(timings) - 1)]
+        split = decision.split()
+        decision.record(split_seconds if split else unsplit_seconds, split)
+        kinds += "S" if split else "u"
+    return kinds
+
+
+def test_dense_batches_stay_split_after_the_first_split_staging() -> None:
+    # 76-84M on steem-20: split 1.48 s, in one share 5.39 s.
+    assert _replay(2.0, [(1.48, 5.39)], 400) == "u" + "S" * 399
+
+
+def test_sparse_batches_stay_in_one_share() -> None:
+    assert _replay(2.0, [(0.1, 0.3)], 400) == "u" * 400
+
+
+def test_batches_that_become_sparse_return_to_one_share_only_after_a_run_of_quick_splits() -> None:
+    # Dense for 50 batches, then each split staging takes 0.4 s, under a quarter of the threshold:
+    # one staging in one share measures again, and stays so while it is quick.
+    dense = [(3.0, 8.0)] * 50
+    assert _replay(2.0, dense + [(0.4, 2.5)], 400) == "u" + "S" * 49 + ("S" * 16 + "u") * 20 + "S" * 10
+    assert _replay(2.0, dense + [(0.4, 1.2)], 400) == "u" + "S" * 65 + "u" * 334
+
+
+def test_a_zero_threshold_splits_every_staging() -> None:
+    assert _replay(0.0, [(0.0, 0.0)], 50) == "S" * 50
 
 
 @pytest.mark.parametrize("value,expected", [("", 1), ("1", 1), ("4", 4), (" 8 ", 8)])
