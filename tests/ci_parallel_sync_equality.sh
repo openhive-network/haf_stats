@@ -155,10 +155,15 @@ install_app() {
 # each. DIR is outside the repository: the unit tests take every .sql file under it for one of the
 # app's.
 shard_sources() {
-    local list family
+    local list family i
     cp -r "$sources/." "$2" || return 1
     for family in users votes content; do
-        list="$(seq -f "'${family}_%g'" 0 $(($1 - 1)) | paste -sd, - | sed 's/,/, /g')"
+        # Not seq -f: the CI runner image's BusyBox seq has no -f.
+        list=""
+        for ((i = 0; i < $1; i++)); do
+            list+="${list:+, }'${family}_$i'"
+        done
+        [ -n "$list" ] || { echo "no $family shards from a shard count of '$1'"; return 1; }
         sed -i "s/SELECT ARRAY\['${family}_0', '${family}_1', '${family}_2', '${family}_3'\]::TEXT \[\];/SELECT ARRAY[$list]::TEXT [];/" "$2/db/process_block_range.sql"
         grep -q "SELECT ARRAY\[$list\]::TEXT \[\];" "$2/db/process_block_range.sql" \
             || { echo "could not set $1 $family shards in $2/db/process_block_range.sql"; return 1; }
